@@ -102,6 +102,12 @@
       "labels": ["dependencies", "go", "patch", "automerge"],
       "automerge": true,
       "automergeType": "pr"
+    },
+    {
+      "description": "modernc.org/sqlite needs downstream modules to pin the exact modernc.org/libc it pins (v1.80.1 as of sqlite v1.63.0). goose v3.30+ requires libc v1.80.2, so hold it until a modernc.org/sqlite release pins libc v1.80.2 or later, then drop this rule.",
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["github.com/pressly/goose/v3"],
+      "allowedVersions": "<3.30.0"
     }
   ],
   "vulnerabilityAlerts": {
