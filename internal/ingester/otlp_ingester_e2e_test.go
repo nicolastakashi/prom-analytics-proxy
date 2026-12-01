@@ -97,13 +97,22 @@ func TestOTLPIngester_E2E_GRPC_FilterAndForward(t *testing.T) {
 			ScopeMetrics: []*metricspb.ScopeMetrics{{Metrics: []*metricspb.Metric{buildGauge("used_metric"), buildGauge("unused_metric")}}},
 		}},
 	}
-	_, err = client.Export(ctx, req)
+	// Run starts the server in the background: wait for it to accept the
+	// call instead of failing on "connection refused".
+	exportCtx, cancelExport := context.WithTimeout(ctx, 30*time.Second)
+	defer cancelExport()
+	_, err = client.Export(exportCtx, req, grpc.WaitForReady(true))
 	assert.NoError(t, err)
 
-	time.Sleep(500 * time.Millisecond)
+	// Both metrics travel in one request, so once used_metric reaches the
+	// collector, unused_metric would have too had it been forwarded.
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		out, err := getLogs(context.Background())
+		assert.NoError(c, err)
+		assert.Contains(c, out, "used_metric")
+	}, 10*time.Second, 100*time.Millisecond)
 	out, err := getLogs(context.Background())
 	assert.NoError(t, err)
-	assert.Contains(t, out, "used_metric")
 	assert.NotContains(t, out, "unused_metric")
 
 	cancel()
