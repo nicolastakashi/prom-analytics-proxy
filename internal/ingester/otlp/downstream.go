@@ -14,7 +14,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
 	_ "google.golang.org/grpc/balancer/roundrobin"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 )
@@ -181,17 +180,19 @@ func NewOTLPExporter(endpoint string, protocol string, opts *ExporterOptions) (M
 			MaxDelay:   o.ConnectMaxDelay,
 		},
 	}
+	sendLimit := 10 * 1024 * 1024
+	if o.MaxSendMsgSizeBytes > 0 {
+		sendLimit = o.MaxSendMsgSizeBytes
+	}
 	conn, err := grpc.NewClient(
 		endpoint,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultServiceConfig(serviceConfig),
 		grpc.WithDefaultCallOptions(
-			grpc.MaxCallSendMsgSize(func() int {
-				if o.MaxSendMsgSizeBytes > 0 {
-					return o.MaxSendMsgSizeBytes
-				}
-				return 10 * 1024 * 1024
-			}()),
+			grpc.MaxCallSendMsgSize(sendLimit),
+			// grpc-go only retries requests that fit its replay buffer (256 KiB
+			// by default); size it to the send limit so large batches still retry.
+			grpc.MaxRetryRPCBufferSize(sendLimit),
 			grpc.MaxCallRecvMsgSize(func() int {
 				if o.MaxRecvMsgSizeBytes > 0 {
 					return o.MaxRecvMsgSizeBytes
@@ -232,9 +233,9 @@ func (e *otlpExporter) Close() error {
 	return nil
 }
 
-// forwarder sends requests to the downstream endpoint under a timeout,
-// retrying once, 250ms later, a send that fails with Unavailable. A forwarder
-// without an exporter has no downstream.
+// forwarder sends requests to the downstream endpoint under a timeout. Retries
+// are left to the exporter's gRPC retry policy. A forwarder without an exporter
+// has no downstream.
 type forwarder struct {
 	exporter MetricsExporter
 	timeout  time.Duration
@@ -251,19 +252,7 @@ func (f *forwarder) forward(ctx context.Context, req *metricspb.ExportMetricsSer
 	fctx, cancel := context.WithTimeout(ctx, tout)
 	defer cancel()
 
-	err := f.exporter.Export(fctx, req)
-	if err == nil || status.Code(err) != codes.Unavailable {
-		return err
-	}
-	select {
-	case <-time.After(250 * time.Millisecond):
-	case <-fctx.Done():
-		return fctx.Err()
-	}
-	fctx2, cancel2 := context.WithTimeout(ctx, tout)
-	defer cancel2()
-	exporterRetriesTotal.Inc()
-	return f.exporter.Export(fctx2, req)
+	return f.exporter.Export(fctx, req)
 }
 
 // close closes the exporter, if any.
