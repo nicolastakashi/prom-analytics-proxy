@@ -32,35 +32,11 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-type mockUsageProvider struct{ MockDBProvider }
-
-func buildGaugeMetric(name string, n int) *metricspb.Metric {
-	dps := make([]*metricspb.NumberDataPoint, 0, n)
-	for i := 0; i < n; i++ {
-		dps = append(dps, &metricspb.NumberDataPoint{Attributes: []*commonpb.KeyValue{}})
-	}
-	return &metricspb.Metric{
-		Name: name,
-		Data: &metricspb.Metric_Gauge{Gauge: &metricspb.Gauge{DataPoints: dps}},
-	}
-}
-
-func buildExportRequest(metrics ...*metricspb.Metric) *colmetricspb.ExportMetricsServiceRequest {
-	return &colmetricspb.ExportMetricsServiceRequest{
-		ResourceMetrics: []*metricspb.ResourceMetrics{
-			{
-				Resource:     &resourcepb.Resource{Attributes: []*commonpb.KeyValue{{Key: "service.name", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "default"}}}}},
-				ScopeMetrics: []*metricspb.ScopeMetrics{{Metrics: metrics}},
-			},
-		},
-	}
-}
-
 func TestExport_DropsUnusedMetrics_KeepsUsedAndUnknown(t *testing.T) {
 	mp := &mockUsageProvider{}
 	cfg := &config.Config{}
 	ing, err := NewOtlpIngester(cfg, mp)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	req := buildExportRequest(
 		buildGaugeMetric("used_metric", 2),
@@ -80,9 +56,10 @@ func TestExport_DropsUnusedMetrics_KeepsUsedAndUnknown(t *testing.T) {
 
 	// After filtering, only used_metric and unknown_metric remain
 	rms := req.ResourceMetrics
-	assert.Len(t, rms, 1)
-	assert.Len(t, rms[0].ScopeMetrics, 1)
+	require.Len(t, rms, 1)
+	require.Len(t, rms[0].ScopeMetrics, 1)
 	got := rms[0].ScopeMetrics[0].Metrics
+	require.Len(t, got, 2)
 	names := []string{got[0].GetName(), got[1].GetName()}
 	assert.ElementsMatch(t, []string{"used_metric", "unknown_metric"}, names)
 
@@ -112,7 +89,7 @@ func TestExport_AllowedJobs_ScopesUnusedDrop(t *testing.T) {
 		},
 	}
 	ing, err := NewOtlpIngester(cfg, mp)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	// DB: mark "unused_metric" as unused globally
 	mp.On("GetSeriesMetadataByNames", mock.Anything, mock.Anything, "").Return([]models.MetricMetadata{
@@ -131,9 +108,10 @@ func TestExport_AllowedJobs_ScopesUnusedDrop(t *testing.T) {
 
 	rms := req.ResourceMetrics
 	// prometheus resource should be removed (empty after drop)
-	assert.Len(t, rms, 1)
+	require.Len(t, rms, 1)
 	assert.Equal(t, "node", commonpbAttrString(rms[0].Resource.Attributes, "service.name"))
-	assert.Len(t, rms[0].ScopeMetrics[0].Metrics, 1)
+	require.Len(t, rms[0].ScopeMetrics, 1)
+	require.Len(t, rms[0].ScopeMetrics[0].Metrics, 1)
 	assert.Equal(t, "unused_metric", rms[0].ScopeMetrics[0].Metrics[0].GetName())
 }
 
@@ -145,7 +123,7 @@ func TestExport_DeniedJobs_DisablesUnusedDrop(t *testing.T) {
 		},
 	}
 	ing, err := NewOtlpIngester(cfg, mp)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	// DB: mark "unused_metric" as unused globally
 	mp.On("GetSeriesMetadataByNames", mock.Anything, mock.Anything, "").Return([]models.MetricMetadata{
@@ -163,9 +141,10 @@ func TestExport_DeniedJobs_DisablesUnusedDrop(t *testing.T) {
 	assert.NoError(t, err)
 
 	rms := req.ResourceMetrics
-	assert.Len(t, rms, 1)
+	require.Len(t, rms, 1)
 	assert.Equal(t, "prometheus", commonpbAttrString(rms[0].Resource.Attributes, "service.name"))
-	assert.Len(t, rms[0].ScopeMetrics[0].Metrics, 1)
+	require.Len(t, rms[0].ScopeMetrics, 1)
+	require.Len(t, rms[0].ScopeMetrics[0].Metrics, 1)
 	assert.Equal(t, "unused_metric", rms[0].ScopeMetrics[0].Metrics[0].GetName())
 }
 
@@ -189,7 +168,7 @@ func TestExport_DryRunMode_RecordsMetricsButDoesNotDrop(t *testing.T) {
 		},
 	}
 	ing, err := NewOtlpIngester(cfg, mp)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	req := buildExportRequest(
 		buildGaugeMetric("used_metric", 2),
@@ -209,10 +188,10 @@ func TestExport_DryRunMode_RecordsMetricsButDoesNotDrop(t *testing.T) {
 
 	// In dry-run mode, all metrics should remain (no filtering applied)
 	rms := req.ResourceMetrics
-	assert.Len(t, rms, 1)
-	assert.Len(t, rms[0].ScopeMetrics, 1)
+	require.Len(t, rms, 1)
+	require.Len(t, rms[0].ScopeMetrics, 1)
 	got := rms[0].ScopeMetrics[0].Metrics
-	assert.Len(t, got, 3) // All metrics should remain
+	require.Len(t, got, 3) // All metrics should remain
 	names := []string{got[0].GetName(), got[1].GetName(), got[2].GetName()}
 	assert.ElementsMatch(t, []string{"used_metric", "unused_metric", "unknown_metric"}, names)
 
@@ -644,20 +623,6 @@ func (d *deadlineExporter) Export(ctx context.Context, _ *colmetricspb.ExportMet
 }
 func (d *deadlineExporter) Close() error { return nil }
 
-type captureExporter struct {
-	captured *colmetricspb.ExportMetricsServiceRequest
-	closed   bool
-}
-
-func (c *captureExporter) Export(ctx context.Context, req *colmetricspb.ExportMetricsServiceRequest) error {
-	c.captured = req
-	return nil
-}
-func (c *captureExporter) Close() error {
-	c.closed = true
-	return nil
-}
-
 func runPostgres(t *testing.T) (db.Provider, func()) {
 	t.Helper()
 	ctx := context.Background()
@@ -716,7 +681,7 @@ func TestOTLPIngester_Integration_UnusedFiltering_PostgreSQL(t *testing.T) {
 	req := &colmetricspb.ExportMetricsServiceRequest{ResourceMetrics: []*metricspb.ResourceMetrics{{Resource: &resourcepb.Resource{}, ScopeMetrics: []*metricspb.ScopeMetrics{{Metrics: []*metricspb.Metric{buildGauge("used_metric"), buildGauge("unused_metric")}}}}}}
 
 	ing, err := NewOtlpIngester(config.DefaultConfig, prov)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	ing.SetExporter(&captureExporter{})
 	_, err = ing.Export(context.Background(), req)
 	assert.NoError(t, err)
@@ -820,7 +785,7 @@ func TestOTLPIngester_Integration_DownstreamCollector(t *testing.T) {
 		_ = exp.Close()
 	}()
 	ing, err := NewOtlpIngester(config.DefaultConfig, prov)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	ing.SetExporter(exp)
 	_, err = ing.Export(context.Background(), req)
 	assert.NoError(t, err)
@@ -874,7 +839,7 @@ func TestOTLPIngester_Integration_CatalogSync_PostgreSQL(t *testing.T) {
 	}
 
 	ing, err := NewOtlpIngester(&cfg, prov)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	// Use a no-op exporter so forwarding doesn't fail with no downstream.
 	ing.SetExporter(&captureExporter{})
 
@@ -975,7 +940,7 @@ func TestOTLPIngester_Run_Shutdown(t *testing.T) {
 	cfg.Ingester.CatalogSync.SeenTTL = 1 * time.Hour
 
 	ing, err := NewOtlpIngester(cfg, mp)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	exp := &captureExporter{}
 	ing.SetExporter(exp)
 	cache := &deadlineCache{}
@@ -1085,4 +1050,182 @@ func TestExport_CatalogSyncDisabled_WritesNoCatalog(t *testing.T) {
 	ing.FlushCatalog(context.Background())
 
 	mp.AssertNotCalled(t, "UpsertMetricsCatalog", mock.Anything, mock.Anything)
+}
+
+// TestExport_CountsReceivedDatapoints verifies every datapoint of the
+// request is counted as received, whether its metric is named or not.
+func TestExport_CountsReceivedDatapoints(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		metrics []*metricspb.Metric
+		want    float64
+	}{
+		{name: "named and unnamed metrics", metrics: []*metricspb.Metric{buildGaugeMetric("some_metric", 2), buildGaugeMetric("", 3)}, want: 5},
+		{name: "single datapoint", metrics: []*metricspb.Metric{buildGaugeMetric("some_metric", 1)}, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := &mockUsageProvider{}
+			mp.On("GetSeriesMetadataByNames", mock.Anything, mock.Anything, "").Return(nil, nil)
+			ing, err := NewOtlpIngester(&config.Config{}, mp)
+			require.NoError(t, err)
+			ing.SetExporter(&captureExporter{})
+
+			got := seriesDeltas(t, []series{{"ingester_receiver_received_metric_points_total", map[string]string{}}}, func() {
+				_, err := ing.Export(context.Background(), buildExportRequest(tc.metrics...))
+				require.NoError(t, err)
+			})
+
+			assert.Equal(t, []float64{tc.want}, got)
+		})
+	}
+}
+
+var droppedPoints = series{"ingester_processor_dropped_metric_points_total", map[string]string{"reason": "unused_metric"}}
+
+// TestExport_CountsDroppedDatapoints verifies the datapoints of every unused
+// metric are counted as dropped, in filter mode and dry-run mode alike; dry
+// run leaves the request untouched.
+func TestExport_CountsDroppedDatapoints(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		dryRun     bool
+		wantMetric []string
+	}{
+		{name: "filter", wantMetric: []string{"used_metric", "unknown_metric"}},
+		{name: "dry run", dryRun: true, wantMetric: []string{"used_metric", "unused_a", "unused_b", "unknown_metric"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := &mockUsageProvider{}
+			mp.On("GetSeriesMetadataByNames", mock.Anything, mock.Anything, "").Return([]models.MetricMetadata{
+				{Name: "used_metric", QueryCount: 1},
+				{Name: "unused_a", IsUnused: true},
+				{Name: "unused_b", IsUnused: true},
+			}, nil)
+			ing, err := NewOtlpIngester(&config.Config{Ingester: config.IngesterConfig{DryRun: tc.dryRun}}, mp)
+			require.NoError(t, err)
+			exp := &captureExporter{}
+			ing.SetExporter(exp)
+			req := buildExportRequest(
+				buildGaugeMetric("used_metric", 4),
+				buildGaugeMetric("unused_a", 3),
+				buildGaugeMetric("unused_b", 5),
+				buildGaugeMetric("unknown_metric", 2),
+			)
+
+			got := seriesDeltas(t, []series{droppedPoints}, func() {
+				_, err := ing.Export(context.Background(), req)
+				require.NoError(t, err)
+			})
+
+			assert.Equal(t, []float64{8}, got)
+			assert.ElementsMatch(t, tc.wantMetric, forwardedNames(exp))
+		})
+	}
+}
+
+// TestExport_DryRun_CountsOnlyDatapointsOfJobsInScope verifies dry run
+// counts, as dropped, only the unused datapoints the filter would drop given
+// the allowed and denied jobs.
+func TestExport_DryRun_CountsOnlyDatapointsOfJobsInScope(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  config.IngesterConfig
+		want float64
+	}{
+		{name: "allowed jobs", cfg: config.IngesterConfig{DryRun: true, AllowedJobs: []string{"prometheus"}}, want: 3},
+		{name: "denied jobs", cfg: config.IngesterConfig{DryRun: true, DeniedJobs: []string{"prometheus"}}, want: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := &mockUsageProvider{}
+			mp.On("GetSeriesMetadataByNames", mock.Anything, mock.Anything, "").Return([]models.MetricMetadata{
+				{Name: "unused_metric", IsUnused: true},
+			}, nil)
+			ing, err := NewOtlpIngester(&config.Config{Ingester: tc.cfg}, mp)
+			require.NoError(t, err)
+			req := buildExportRequestForJobs(
+				[]string{"prometheus", "node"},
+				[][]*metricspb.Metric{
+					{buildGaugeMetric("unused_metric", 3)},
+					{buildGaugeMetric("unused_metric", 5)},
+				},
+			)
+
+			got := seriesDeltas(t, []series{droppedPoints}, func() {
+				_, err := ing.Export(context.Background(), req)
+				require.NoError(t, err)
+			})
+
+			assert.Equal(t, []float64{tc.want}, got)
+		})
+	}
+}
+
+// TestExport_WalksEveryScopeMetrics verifies the metrics of every
+// ScopeMetrics of a resource are counted as received, looked up and filtered.
+func TestExport_WalksEveryScopeMetrics(t *testing.T) {
+	mp := &mockUsageProvider{}
+	var looked []string
+	mp.On("GetSeriesMetadataByNames", mock.Anything, mock.Anything, "").Run(func(args mock.Arguments) {
+		looked = append(looked, args.Get(1).([]string)...)
+	}).Return([]models.MetricMetadata{
+		{Name: "first_scope_metric", QueryCount: 1},
+		{Name: "second_scope_unused", IsUnused: true},
+	}, nil)
+	ing, err := NewOtlpIngester(&config.Config{}, mp)
+	require.NoError(t, err)
+	exp := &captureExporter{}
+	ing.SetExporter(exp)
+	req := buildExportRequest()
+	req.ResourceMetrics[0].ScopeMetrics = []*metricspb.ScopeMetrics{
+		{Metrics: []*metricspb.Metric{buildGaugeMetric("first_scope_metric", 2)}},
+		{Metrics: []*metricspb.Metric{buildGaugeMetric("second_scope_unused", 3)}},
+	}
+
+	got := seriesDeltas(t, []series{
+		{"ingester_receiver_received_metric_points_total", map[string]string{}},
+		droppedPoints,
+	}, func() {
+		_, err := ing.Export(context.Background(), req)
+		require.NoError(t, err)
+	})
+
+	assert.Equal(t, []float64{5, 3}, got)
+	assert.Equal(t, []string{"first_scope_metric"}, forwardedNames(exp))
+	assert.ElementsMatch(t, []string{"first_scope_metric", "second_scope_unused"}, looked)
+}
+
+// TestExport_RequestWithoutNamedMetrics_ForwardsNothingAndTouchesNothing
+// verifies a request with no metric, or only unnamed ones, is neither
+// forwarded nor looked up in the cache or database, and queues nothing for
+// the catalog.
+func TestExport_RequestWithoutNamedMetrics_ForwardsNothingAndTouchesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  *colmetricspb.ExportMetricsServiceRequest
+	}{
+		{name: "no metric", req: buildExportRequest()},
+		{name: "only unnamed metrics", req: buildExportRequest(buildGaugeMetric("", 2))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := &mockUsageProvider{}
+			cfg := &config.Config{}
+			cfg.Ingester.CatalogSync.Enabled = true
+			ing, err := NewOtlpIngester(cfg, mp)
+			require.NoError(t, err)
+			cache := &deadlineCache{}
+			ing.SetMetricCache(cache)
+			exp := &captureExporter{}
+			ing.SetExporter(exp)
+
+			_, err = ing.Export(context.Background(), tc.req)
+			require.NoError(t, err)
+			ing.FlushCatalog(context.Background())
+
+			assert.Nil(t, exp.captured)
+			assert.Empty(t, cache.reads)
+			assert.Empty(t, cache.writes)
+			mp.AssertNotCalled(t, "GetSeriesMetadataByNames", mock.Anything, mock.Anything, mock.Anything)
+			mp.AssertNotCalled(t, "UpsertMetricsCatalog", mock.Anything, mock.Anything)
+		})
+	}
 }
