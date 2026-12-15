@@ -2,6 +2,11 @@ package otlp
 
 import "time"
 
+const (
+	retryInitial = time.Second
+	retryMax     = 15 * time.Second
+)
+
 // retryBackoff is a capped exponential delay with equal jitter.
 type retryBackoff struct {
 	initial, max time.Duration

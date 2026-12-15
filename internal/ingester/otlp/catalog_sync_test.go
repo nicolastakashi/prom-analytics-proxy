@@ -3,17 +3,13 @@ package otlp
 import (
 	"context"
 	"fmt"
-	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/nicolastakashi/prom-analytics-proxy/api/models"
 	"github.com/nicolastakashi/prom-analytics-proxy/internal/config"
-	"github.com/nicolastakashi/prom-analytics-proxy/internal/db"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	metricsv1pb "go.opentelemetry.io/proto/otlp/metrics/v1"
 )
 
@@ -288,52 +284,8 @@ func newCatalogIngester(t *testing.T, store Store, seen *fakeCatalogSeenCache) *
 
 func exportMetrics(t *testing.T, ing *OtlpIngester, metrics ...*metricsv1pb.Metric) {
 	t.Helper()
-	_, err := ing.Export(context.Background(), &colmetricspb.ExportMetricsServiceRequest{
-		ResourceMetrics: []*metricsv1pb.ResourceMetrics{{
-			ScopeMetrics: []*metricsv1pb.ScopeMetrics{{Metrics: metrics}},
-		}},
-	})
+	_, err := ing.Export(context.Background(), metricsRequest(metrics...))
 	require.NoError(t, err)
-}
-
-// fakeStore answers every usage lookup with no records and records each
-// catalog upsert, failing it with err. It is safe for concurrent use.
-type fakeStore struct {
-	mu      sync.Mutex
-	err     error
-	upserts [][]db.MetricCatalogItem
-}
-
-func (s *fakeStore) GetSeriesMetadataByNames(context.Context, []string, string) ([]models.MetricMetadata, error) {
-	return nil, nil
-}
-
-func (s *fakeStore) UpsertMetricsCatalog(_ context.Context, items []db.MetricCatalogItem) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.upserts = append(s.upserts, items)
-	return s.err
-}
-
-// setErr makes later upserts fail with err.
-func (s *fakeStore) setErr(err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.err = err
-}
-
-func (s *fakeStore) upsertedNames() [][]string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out [][]string
-	for _, items := range s.upserts {
-		var names []string
-		for _, item := range items {
-			names = append(names, item.Name)
-		}
-		out = append(out, names)
-	}
-	return out
 }
 
 // fakeCatalogSeenCache is an in-memory CatalogSeenCache for testing Redis path behaviour.
