@@ -3,6 +3,7 @@ package otlp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	_ "google.golang.org/grpc/balancer/roundrobin"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/resolver"
 	"google.golang.org/grpc/status"
 )
 
@@ -69,6 +71,9 @@ type ExporterOptions struct {
 	ConnectBaseDelay    time.Duration
 	ConnectMaxDelay     time.Duration
 	ConnectMultiplier   float64
+	// RefreshInterval is how often a DNS target is re-resolved; 0 re-resolves
+	// only when a connection fails.
+	RefreshInterval time.Duration
 
 	// dialOptions are appended to the client's dial options.
 	dialOptions []grpc.DialOption
@@ -170,12 +175,16 @@ func mergeExporterOptions(opts *ExporterOptions) ExporterOptions {
 		if opts.ConnectMultiplier > 0 {
 			o.ConnectMultiplier = opts.ConnectMultiplier
 		}
+		o.RefreshInterval = opts.RefreshInterval
 	}
 	return o
 }
 
 func NewOTLPExporter(endpoint string, opts *ExporterOptions) (MetricsExporter, error) {
 	o := mergeExporterOptions(opts)
+	if o.RefreshInterval < 0 || (o.RefreshInterval > 0 && o.RefreshInterval < minRefreshInterval) {
+		return nil, fmt.Errorf("downstream refresh interval %s must be 0 or at least %s", o.RefreshInterval, minRefreshInterval)
+	}
 	serviceConfig, err := buildServiceConfigJSON(o)
 	if err != nil {
 		return nil, err
@@ -198,6 +207,9 @@ func NewOTLPExporter(endpoint string, opts *ExporterOptions) (MetricsExporter, e
 		),
 		grpc.WithConnectParams(connectParams),
 	}, o.dialOptions...)
+	if o.RefreshInterval > 0 {
+		dialOptions = append(dialOptions, grpc.WithResolvers(pollingDNSBuilder{dns: resolver.Get("dns"), interval: o.RefreshInterval}))
+	}
 	conn, err := grpc.NewClient(endpoint, dialOptions...)
 	if err != nil {
 		return nil, err
@@ -294,6 +306,7 @@ func downstreamExporterOptions(cfg *config.Config) ExporterOptions {
 		ConnectBaseDelay:  cfg.Ingester.OTLP.DownstreamConnectBaseDelay,
 		ConnectMaxDelay:   cfg.Ingester.OTLP.DownstreamConnectMaxDelay,
 		ConnectMultiplier: cfg.Ingester.OTLP.DownstreamConnectBackoffMultiplier,
+		RefreshInterval:   cfg.Ingester.OTLP.DownstreamRefreshInterval,
 	}
 }
 

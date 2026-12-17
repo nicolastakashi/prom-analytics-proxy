@@ -133,3 +133,15 @@ func responseOfSize(n int) func() (*metricspb.ExportMetricsServiceResponse, erro
 func dialBufconn(lis *bufconn.Listener) grpc.DialOption {
 	return dialBufconnBy(func(string) (*bufconn.Listener, error) { return lis, nil })
 }
+
+// A refresh interval below the DNS resolver's re-resolution floor or negative is rejected at construction.
+func TestNewOTLPExporter_RejectsUnusableRefreshInterval(t *testing.T) {
+	for _, interval := range []time.Duration{-time.Second, time.Second, 29 * time.Second} {
+		exp, err := NewOTLPExporter("dns:///backends.test.:4317", &ExporterOptions{RefreshInterval: interval})
+		require.EqualError(t, err, "downstream refresh interval "+interval.String()+" must be 0 or at least 30s")
+		require.Nil(t, exp)
+	}
+	exp, err := NewOTLPExporter("dns:///backends.test.:4317", &ExporterOptions{RefreshInterval: 30 * time.Second})
+	require.NoError(t, err)
+	require.NoError(t, exp.Close())
+}
