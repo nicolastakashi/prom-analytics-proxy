@@ -779,7 +779,7 @@ func TestOTLPIngester_Integration_DownstreamCollector(t *testing.T) {
 	}
 	req := &colmetricspb.ExportMetricsServiceRequest{ResourceMetrics: []*metricspb.ResourceMetrics{{Resource: &resourcepb.Resource{}, ScopeMetrics: []*metricspb.ScopeMetrics{{Metrics: []*metricspb.Metric{buildGauge("used_metric"), buildGauge("unused_metric")}}}}}}
 
-	exp, err := otlppkg.NewOTLPExporter(endpoint, string(config.ProtocolOTLP), nil)
+	exp, err := otlppkg.NewOTLPExporter(endpoint, nil)
 	assert.NoError(t, err)
 	defer func() {
 		_ = exp.Close()
