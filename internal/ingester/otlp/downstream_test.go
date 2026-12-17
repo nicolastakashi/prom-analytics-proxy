@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
 	"io"
 	"net"
 	"strings"
@@ -145,6 +146,7 @@ func TestDownstreamExporterOptions_MapsEveryConfigField(t *testing.T) {
 	o.DownstreamConnectBaseDelay = 8 * time.Second
 	o.DownstreamConnectMaxDelay = 9 * time.Second
 	o.DownstreamConnectBackoffMultiplier = 10.5
+	o.DownstreamRefreshInterval = 11 * time.Minute
 
 	require.Equal(t, ExporterOptions{
 		MaxSendMsgSizeBytes: 1,
@@ -155,6 +157,7 @@ func TestDownstreamExporterOptions_MapsEveryConfigField(t *testing.T) {
 		ConnectBaseDelay:    8 * time.Second,
 		ConnectMaxDelay:     9 * time.Second,
 		ConnectMultiplier:   10.5,
+		RefreshInterval:     11 * time.Minute,
 	}, downstreamExporterOptions(cfg))
 }
 
@@ -380,4 +383,37 @@ func TestForwarder_TransparentRetryIsNotCounted(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, srv.streams.Load(), "the refused stream should be retried transparently, once")
 	assert.Equal(t, retries, metricValue(t, "ingester_exporter_retries_total", map[string]string{}))
+}
+
+// The refresh interval is off by default and set by its flag or env var; a flag overrides the env var.
+// Not parallel: swaps config.DefaultConfig and sets an environment variable.
+func TestRegisterOTLPFlags_DownstreamRefreshInterval(t *testing.T) {
+	saved := *config.DefaultConfig
+	t.Cleanup(func() { *config.DefaultConfig = saved })
+
+	parse := func(args ...string) time.Duration {
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		RegisterOTLPFlags(fs)
+		require.NoError(t, config.ApplyEnv(fs))
+		require.NoError(t, fs.Parse(args))
+		return config.DefaultConfig.Ingester.OTLP.DownstreamRefreshInterval
+	}
+
+	require.Zero(t, parse())
+	require.Equal(t, 90*time.Second, parse("-otlp-downstream-refresh-interval=90s"))
+
+	t.Setenv("PROM_ANALYTICS_PROXY_OTLP_DOWNSTREAM_REFRESH_INTERVAL", "2m")
+	require.Equal(t, 2*time.Minute, parse())
+	require.Equal(t, 3*time.Minute, parse("-otlp-downstream-refresh-interval=3m"))
+}
+
+// The mapped refresh interval is validated when the downstream exporter is built.
+func TestInitDownstreamExporter_RejectsUnusableRefreshInterval(t *testing.T) {
+	t.Parallel()
+	cfg := &config.Config{}
+	cfg.Ingester.OTLP.DownstreamAddress = "dns:///backends.test.:4317"
+	cfg.Ingester.OTLP.DownstreamRefreshInterval = -time.Minute
+	exp, err := initDownstreamExporter(cfg)
+	require.ErrorContains(t, err, "refresh interval")
+	require.Nil(t, exp)
 }

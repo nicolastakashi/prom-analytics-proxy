@@ -2,6 +2,7 @@ package otlp
 
 import (
 	"math"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -132,4 +133,53 @@ func responseOfSize(n int) func() (*metricspb.ExportMetricsServiceResponse, erro
 // dialBufconn routes every dial to lis.
 func dialBufconn(lis *bufconn.Listener) grpc.DialOption {
 	return dialBufconnBy(func(string) (*bufconn.Listener, error) { return lis, nil })
+}
+
+// A DNS target, named with or without the scheme, rejects at construction a
+// refresh interval below grpc's 30s minimum interval between lookups.
+func TestNewOTLPExporter_RejectsRefreshIntervalBelowFloorForDNSTarget(t *testing.T) {
+	t.Parallel()
+	for _, endpoint := range []string{"dns:///backends.test.:4317", "dns://127.0.0.1:53/backends.test.:4317", "backends.test.:4317", "localhost:4317"} {
+		for _, interval := range []time.Duration{time.Second, 29 * time.Second} {
+			exp, err := NewOTLPExporter(endpoint, &ExporterOptions{RefreshInterval: interval})
+			require.EqualError(t, err, "downstream refresh interval "+interval.String()+" must be 0 or at least 30s", endpoint)
+			require.Nil(t, exp, endpoint)
+		}
+		exp, err := NewOTLPExporter(endpoint, &ExporterOptions{RefreshInterval: 30 * time.Second})
+		require.NoError(t, err, endpoint)
+		require.NoError(t, exp.Close())
+	}
+}
+
+// A target that is not DNS accepts any non-negative refresh interval.
+func TestNewOTLPExporter_AcceptsShortRefreshIntervalForNonDNSTarget(t *testing.T) {
+	t.Parallel()
+	for _, endpoint := range []string{"passthrough:///backends.test:4317", "unix:///tmp/otlp.sock"} {
+		exp, err := NewOTLPExporter(endpoint, &ExporterOptions{RefreshInterval: time.Second})
+		require.NoError(t, err, endpoint)
+		require.NoError(t, exp.Close())
+	}
+}
+
+// A negative refresh interval is rejected at construction for every target.
+func TestNewOTLPExporter_RejectsNegativeRefreshInterval(t *testing.T) {
+	t.Parallel()
+	for _, endpoint := range []string{"dns:///backends.test.:4317", "backends.test.:4317", "passthrough:///backends.test:4317", "unix:///tmp/otlp.sock"} {
+		exp, err := NewOTLPExporter(endpoint, &ExporterOptions{RefreshInterval: -time.Second})
+		require.EqualError(t, err, "downstream refresh interval -1s must be 0 or at least 30s", endpoint)
+		require.Nil(t, exp, endpoint)
+	}
+}
+
+// A construction rejected for its refresh interval leaves no goroutine behind.
+// Not parallel: counts process-wide goroutines.
+func TestNewOTLPExporter_RejectedRefreshIntervalLeaksNoGoroutines(t *testing.T) {
+	const rejections = 100
+	before := runtime.NumGoroutine()
+	for range rejections {
+		_, err := NewOTLPExporter("dns:///backends.test.:4317", &ExporterOptions{RefreshInterval: time.Second})
+		require.Error(t, err)
+	}
+	// A leak keeps at least one goroutine per rejection; the margin absorbs unrelated ones.
+	require.Eventually(t, func() bool { return runtime.NumGoroutine() < before+rejections/2 }, 5*time.Second, 10*time.Millisecond)
 }

@@ -201,10 +201,14 @@ The ingester also stops calling the cache after 3 consecutive cache calls, reads
 
 Each forward to `-otlp-downstream-address` runs under one time limit, `-otlp-downstream-timeout` (default 5s), shortened when the incoming request's deadline leaves less time. The limit covers every attempt of the gRPC retry policy (`-otlp-downstream-retry-*`) and every backoff wait between them, so a slow attempt leaves fewer than `-otlp-downstream-retry-max-attempts` attempts. When the limit expires, `Export` returns `DeadlineExceeded` to the sender.
 
+By default a `dns` address is re-resolved only when a connection fails. `-otlp-downstream-refresh-interval` (at least 30s for a `dns` address; other schemes ignore it) also re-resolves it periodically, so added and removed backends are picked up within about the interval plus 30s: a lookup triggered by a failed connection starts grpc's 30s minimum wait between lookups, and a periodic one falling inside it waits. Traffic spreads across the backends only with `round_robin`. With the interval set, a lookup that fails or returns no addresses keeps the last backends and is retried with backoff, up to about 2 minutes apart, so recovery after a DNS outage can take that long.
+
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `ingester_rpc_client_duration_seconds` | Histogram | `rpc.system`, `rpc.service`, `rpc.method`, `network.transport`, `code` | Duration of each `Export` call to `-otlp-downstream-address`, including retries made by the gRPC retry policy (`-otlp-downstream-retry-*`). `code` is the gRPC status of the call. |
 | `ingester_exporter_retries_total` | Counter | | Attempts the gRPC retry policy (`-otlp-downstream-retry-*`) makes after the first attempt of an `Export` call to `-otlp-downstream-address`. Transparent retries, which grpc-go makes on its own for a request that never reached the server, are not counted, except one made when the stream to the downstream could not be created, which grpc-go reports like a policy retry. |
+| `ingester_downstream_resolved_backends` | Gauge | | Backend addresses in the last successful DNS resolution of `-otlp-downstream-address`. Reported only for a `dns` address with a refresh interval set; `0` otherwise. |
+| `ingester_downstream_last_refresh_timestamp_seconds` | Gauge | | Unix time of the last successful DNS resolution of `-otlp-downstream-address`. Reported only for a `dns` address with a refresh interval set; `0` otherwise. |
 
 ### Catalog sync
 
