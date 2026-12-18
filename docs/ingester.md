@@ -199,7 +199,6 @@ The whole lookup of a request runs under one time limit, `-otlp-lookup-timeout` 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `ingester_rpc_client_duration_seconds` | Histogram | `rpc.system`, `rpc.service`, `rpc.method`, `network.transport`, `code` | Duration of each `Export` call to `-otlp-downstream-address`, including retries made by the gRPC retry policy (`-otlp-downstream-retry-*`). `code` is the gRPC status of the call. |
-| `ingester_exporter_retries_total` | Counter | | Second `Export` attempts the ingester makes after a call fails with `Unavailable`. Retries made by the gRPC retry policy are not counted. |
 
 ### Catalog sync
 
