@@ -1170,8 +1170,8 @@ func TestExport_CacheTimeout_LaterChunksStillReadCache(t *testing.T) {
 }
 
 // TestExport_CanceledRequest_SkippedChunksNotCounted verifies a canceled
-// request's lookup reads the cache for every chunk, calls the database once
-// and counts none of its names unresolved.
+// request's lookup does not read the cache, calls the database once and
+// counts none of its names unresolved.
 func TestExport_CanceledRequest_SkippedChunksNotCounted(t *testing.T) {
 	mp := &mockUsageProvider{}
 	mp.On("GetSeriesMetadataByNames", mock.Anything, mock.Anything, "").Return(nil, assert.AnError)
@@ -1198,7 +1198,7 @@ func TestExport_CanceledRequest_SkippedChunksNotCounted(t *testing.T) {
 	})
 
 	assert.Equal(t, []float64{0, 0, 0, 0}, got)
-	assert.Equal(t, 3, cache.reads)
+	assert.Zero(t, cache.reads)
 	mp.AssertNumberOfCalls(t, "GetSeriesMetadataByNames", 1)
 }
 
@@ -1372,7 +1372,7 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 // TestExport_CacheReadFailure verifies a cache read that fails part way
 // keeps the names it answered, sends only the rest to the database without
 // counting them as misses, and counts the failed call once by whether it
-// timed out, unless the request was canceled, whatever the error.
+// timed out. A canceled request does not read the cache.
 func TestExport_CacheReadFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -1386,7 +1386,11 @@ func TestExport_CacheReadFailure(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mp := &mockUsageProvider{}
-			mp.On("GetSeriesMetadataByNames", mock.Anything, []string{"unread"}, "").Return(nil, nil).Once()
+			var unread any = mock.Anything // canceled request: no cache read, every name goes to the database
+			if tc.reason != "" {
+				unread = []string{"unread"}
+			}
+			mp.On("GetSeriesMetadataByNames", mock.Anything, unread, "").Return(nil, nil).Once()
 			ing, err := NewOtlpIngester(&config.Config{}, mp)
 			require.NoError(t, err)
 			ing.SetMetricCache(&scriptedCache{
@@ -1412,6 +1416,8 @@ func TestExport_CacheReadFailure(t *testing.T) {
 
 			want := []float64{1, 0, 0, 0, 0, 1, 1, 1}
 			switch tc.reason {
+			case "":
+				want = []float64{0, 0, 0, 0, 0, 0, 0, 2}
 			case "timeout":
 				want[2] = 1
 			case "error":

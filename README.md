@@ -390,7 +390,7 @@ Flags (metrics ingester):
   -ingester-cache-enabled
     	Enable metric usage caching (env PROM_ANALYTICS_PROXY_INGESTER_CACHE_ENABLED)
   -ingester-cache-operation-timeout duration
-    	Timeout for cache get/set operations, capped at a tenth of the time the usage lookup has left; the cap is at least 5ms (env PROM_ANALYTICS_PROXY_INGESTER_CACHE_OPERATION_TIMEOUT) (default 200ms)
+    	Timeout for cache get/set operations, capped at a tenth of the time the usage lookup has left; the cache is skipped when less than 5ms is left (env PROM_ANALYTICS_PROXY_INGESTER_CACHE_OPERATION_TIMEOUT) (default 200ms)
   -ingester-cache-password string
     	Cache password (optional) (env PROM_ANALYTICS_PROXY_INGESTER_CACHE_PASSWORD)
   -ingester-cache-unused-ttl duration

@@ -42,38 +42,6 @@ type breakerEvent struct {
 
 type ctxKey struct{}
 
-// scriptedDependency is a dependency whose calls return what setAnswer
-// scripts, counting those that reach it.
-type scriptedDependency struct {
-	calls atomic.Int64 // calls that reached the dependency
-
-	scriptMu sync.Mutex
-	answer   func(ctx context.Context) error
-}
-
-// setAnswer makes later calls return answer(ctx); nil: succeed.
-func (d *scriptedDependency) setAnswer(answer func(ctx context.Context) error) {
-	d.scriptMu.Lock()
-	defer d.scriptMu.Unlock()
-	d.answer = answer
-}
-
-// failWith makes later calls fail with err; nil: succeed.
-func (d *scriptedDependency) failWith(err error) {
-	d.setAnswer(func(context.Context) error { return err })
-}
-
-func (d *scriptedDependency) respond(ctx context.Context) error {
-	d.calls.Add(1)
-	d.scriptMu.Lock()
-	answer := d.answer
-	d.scriptMu.Unlock()
-	if answer == nil {
-		return nil
-	}
-	return answer(ctx)
-}
-
 // breakerFixture is a circuitBreaker with a threshold of 3 and a backoff
 // doubling from 1s to 8s, over a fake dependency.
 type breakerFixture struct {
@@ -89,9 +57,6 @@ type breakerFixture struct {
 }
 
 func sec(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
-
-// mostJitter draws the whole backoff as the delay.
-func mostJitter(n int64) int64 { return n - 1 }
 
 func newBreakerFixture(randInt64N func(int64) int64) *breakerFixture {
 	f := &breakerFixture{}
