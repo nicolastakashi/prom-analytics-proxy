@@ -305,6 +305,9 @@ type OtlpIngesterConfig struct {
 	DownstreamConnectBaseDelay         time.Duration `yaml:"downstream_connect_base_delay,omitempty"`
 	DownstreamConnectMaxDelay          time.Duration `yaml:"downstream_connect_max_delay,omitempty"`
 	DownstreamConnectBackoffMultiplier float64       `yaml:"downstream_connect_backoff_multiplier,omitempty"`
+	// DownstreamRefreshInterval is how often a DNS downstream address is
+	// re-resolved to pick up added and removed backends. 0 disables it.
+	DownstreamRefreshInterval time.Duration `yaml:"downstream_refresh_interval,omitempty"`
 	// LookupChunkSize is the batch size for database lookups when checking metric usage.
 	// Larger values reduce database queries but increase memory usage and query time.
 	// Default: 1000 (was 500). PostgreSQL supports much larger values, SQLite limit is 999.
@@ -709,6 +712,7 @@ func logIngesterOTLPConfig(cfg *Config) {
 		"Ingester.OTLP.DownstreamConnectBaseDelay", cfg.Ingester.OTLP.DownstreamConnectBaseDelay,
 		"Ingester.OTLP.DownstreamConnectMaxDelay", cfg.Ingester.OTLP.DownstreamConnectMaxDelay,
 		"Ingester.OTLP.DownstreamConnectBackoffMultiplier", cfg.Ingester.OTLP.DownstreamConnectBackoffMultiplier,
+		"Ingester.OTLP.DownstreamRefreshInterval", cfg.Ingester.OTLP.DownstreamRefreshInterval,
 		"Ingester.OTLP.LookupChunkSize", cfg.Ingester.OTLP.LookupChunkSize,
 		"Ingester.OTLP.LookupTimeout", cfg.Ingester.OTLP.LookupTimeout,
 	)

@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -175,6 +176,18 @@ database:
 	err = LoadConfig(tmpfile.Name())
 	require.NoError(t, err)
 	assert.Equal(t, "legacy.db", DefaultConfig.Database.SQLite.DatabasePath)
+}
+
+func TestLoadConfig_DownstreamRefreshInterval(t *testing.T) {
+	originalConfig := DefaultConfig
+	defer func() { DefaultConfig = originalConfig }()
+	DefaultConfig = &Config{}
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("ingester:\n  otlp:\n    downstream_refresh_interval: 45s\n"), 0o600))
+
+	require.NoError(t, LoadConfig(path))
+	assert.Equal(t, 45*time.Second, DefaultConfig.Ingester.OTLP.DownstreamRefreshInterval)
 }
 
 func TestLoadConfig_InvalidYAML(t *testing.T) {

@@ -3,6 +3,7 @@ package otlp
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	metricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	"golang.org/x/net/dns/dnsmessage"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/test/bufconn"
@@ -26,6 +28,9 @@ type fakeDNS struct {
 	mu      sync.Mutex
 	addrs   []string
 	aLookup atomic.Int64
+	// down makes every connection attempt fail; dials counts the attempts.
+	down  atomic.Bool
+	dials atomic.Int64
 }
 
 func (d *fakeDNS) set(ips ...string) {
@@ -35,6 +40,10 @@ func (d *fakeDNS) set(ips ...string) {
 }
 
 func (d *fakeDNS) dial(context.Context, string, string) (net.Conn, error) {
+	d.dials.Add(1)
+	if d.down.Load() {
+		return nil, &net.OpError{Op: "dial", Err: net.UnknownNetworkError("dns unreachable")}
+	}
 	client, server := net.Pipe()
 	go d.serve(server)
 	return client, nil
@@ -93,6 +102,9 @@ func prewarmResolverConfig() {
 	_, _ = r.LookupHost(context.Background(), "prewarm.test.")
 }
 
+// discoveryInterval is the refresh interval the discovery tests configure.
+const discoveryInterval = time.Minute
+
 // discoveryEnv is a downstream client on a DNS name backed by two backends:
 // first at 10.0.0.1 and second at 10.0.0.2.
 type discoveryEnv struct {
@@ -103,7 +115,7 @@ type discoveryEnv struct {
 
 // Not parallel: points net.DefaultResolver, which grpc's DNS resolver uses, at the fake DNS.
 // Must run inside a synctest bubble.
-func newDiscoveryEnv(t *testing.T, balancer string, initial ...string) *discoveryEnv {
+func newDiscoveryEnv(t *testing.T, opts ExporterOptions, initial ...string) *discoveryEnv {
 	t.Helper()
 	dns := &fakeDNS{}
 	origPreferGo, origDial := net.DefaultResolver.PreferGo, net.DefaultResolver.Dial
@@ -116,35 +128,33 @@ func newDiscoveryEnv(t *testing.T, balancer string, initial ...string) *discover
 	backends := map[string]*scriptedBackend{"10.0.0.1": first, "10.0.0.2": second}
 	dns.set(initial...)
 
-	exp, err := NewOTLPExporter(discoveryEndpoint, &ExporterOptions{
-		BalancerName: balancer,
-		dialOptions: []grpc.DialOption{dialBufconnBy(func(addr string) (*bufconn.Listener, error) {
-			host, _, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			b, ok := backends[host]
-			if !ok {
-				return nil, &net.OpError{Op: "dial", Err: net.UnknownNetworkError("no such backend")}
-			}
-			return b.lis, nil
-		})},
-	})
+	opts.dialOptions = []grpc.DialOption{dialBufconnBy(func(addr string) (*bufconn.Listener, error) {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		b, ok := backends[host]
+		if !ok {
+			return nil, &net.OpError{Op: "dial", Err: net.UnknownNetworkError("no such backend")}
+		}
+		return b.lis, nil
+	})}
+	exp, err := NewOTLPExporter(discoveryEndpoint, &opts)
 	require.NoError(t, err)
 	closeConnOnCleanup(t, exp)
 	return &discoveryEnv{dns: dns, first: first, second: second, exp: exp}
 }
 
-// send exports once a second for d.
-func (e *discoveryEnv) send(d time.Duration) {
-	exportEvery(e.exp, time.Second, d, time.Second)
+// send exports once a second for d and returns how many exports failed.
+func (e *discoveryEnv) send(d time.Duration) int {
+	return exportEvery(e.exp, time.Second, d, time.Second)
 }
 
 // Not parallel: swaps net.DefaultResolver (process-wide) and runs in a synctest bubble.
 func TestDownstreamDiscovery_BothBackendsInDNSAtStartShareTraffic(t *testing.T) {
 	prewarmResolverConfig()
 	synctest.Test(t, func(t *testing.T) {
-		e := newDiscoveryEnv(t, "round_robin", "10.0.0.1", "10.0.0.2")
+		e := newDiscoveryEnv(t, ExporterOptions{BalancerName: "round_robin"}, "10.0.0.1", "10.0.0.2")
 		e.send(10 * time.Second)
 		require.Positive(t, e.first.calls.Load())
 		require.Positive(t, e.second.calls.Load())
@@ -155,7 +165,7 @@ func TestDownstreamDiscovery_BothBackendsInDNSAtStartShareTraffic(t *testing.T) 
 func TestDownstreamDiscovery_NewBackendGetsNoTrafficWhileConnectionsStayUp(t *testing.T) {
 	prewarmResolverConfig()
 	synctest.Test(t, func(t *testing.T) {
-		e := newDiscoveryEnv(t, "round_robin", "10.0.0.1")
+		e := newDiscoveryEnv(t, ExporterOptions{BalancerName: "round_robin"}, "10.0.0.1")
 		e.send(10 * time.Second)
 		require.Positive(t, e.first.calls.Load())
 		require.EqualValues(t, 1, e.dns.aLookup.Load())
@@ -175,7 +185,7 @@ func TestDownstreamDiscovery_NewBackendGetsNoTrafficWhileConnectionsStayUp(t *te
 func TestDownstreamDiscovery_LostConnectionTriggersReResolution(t *testing.T) {
 	prewarmResolverConfig()
 	synctest.Test(t, func(t *testing.T) {
-		e := newDiscoveryEnv(t, "round_robin", "10.0.0.1")
+		e := newDiscoveryEnv(t, ExporterOptions{BalancerName: "round_robin"}, "10.0.0.1")
 		e.send(10 * time.Second)
 		e.dns.set("10.0.0.1", "10.0.0.2")
 		e.first.srv.Stop()
@@ -185,14 +195,229 @@ func TestDownstreamDiscovery_LostConnectionTriggersReResolution(t *testing.T) {
 	})
 }
 
+// With a refresh interval set, a lost connection still triggers re-resolution
+// well before the interval.
+// Not parallel: swaps net.DefaultResolver (process-wide) and runs in a synctest bubble.
+func TestDownstreamDiscovery_LostConnectionTriggersReResolutionWithRefreshInterval(t *testing.T) {
+	prewarmResolverConfig()
+	synctest.Test(t, func(t *testing.T) {
+		e := newDiscoveryEnv(t, ExporterOptions{BalancerName: "round_robin", RefreshInterval: 10 * time.Minute}, "10.0.0.1")
+		e.send(10 * time.Second)
+		e.dns.set("10.0.0.1", "10.0.0.2")
+		e.first.srv.Stop()
+		e.send(time.Minute)
+		require.Positive(t, e.second.calls.Load())
+	})
+}
+
 // Without a balancer name, traffic goes to the first resolved backend only.
 // Not parallel: swaps net.DefaultResolver (process-wide) and runs in a synctest bubble.
 func TestDownstreamDiscovery_NoBalancerSendsToFirstBackendOnly(t *testing.T) {
 	prewarmResolverConfig()
 	synctest.Test(t, func(t *testing.T) {
-		e := newDiscoveryEnv(t, "", "10.0.0.1", "10.0.0.2")
+		e := newDiscoveryEnv(t, ExporterOptions{}, "10.0.0.1", "10.0.0.2")
 		e.send(10 * time.Second)
 		require.Positive(t, e.first.calls.Load())
 		require.Zero(t, e.second.calls.Load())
+	})
+}
+
+// A backend added to DNS receives traffic within the refresh interval.
+// Not parallel: swaps net.DefaultResolver (process-wide) and runs in a synctest bubble.
+func TestDownstreamDiscovery_RefreshGivesNewBackendTrafficWithinInterval(t *testing.T) {
+	prewarmResolverConfig()
+	synctest.Test(t, func(t *testing.T) {
+		e := newDiscoveryEnv(t, ExporterOptions{BalancerName: "round_robin", RefreshInterval: discoveryInterval}, "10.0.0.1")
+		e.send(10 * time.Second)
+		require.Zero(t, e.second.calls.Load())
+
+		e.dns.set("10.0.0.1", "10.0.0.2")
+		e.send(discoveryInterval)
+
+		require.Positive(t, e.second.calls.Load(), "new backend received no traffic within the interval")
+	})
+}
+
+// A backend removed from DNS stops receiving new traffic within the refresh
+// interval; a request already running on it completes.
+// Not parallel: swaps net.DefaultResolver (process-wide) and runs in a synctest bubble.
+func TestDownstreamDiscovery_RefreshStopsTrafficToRemovedBackendAndFinishesInFlight(t *testing.T) {
+	prewarmResolverConfig()
+	synctest.Test(t, func(t *testing.T) {
+		e := newDiscoveryEnv(t, ExporterOptions{BalancerName: "round_robin", RefreshInterval: discoveryInterval}, "10.0.0.1", "10.0.0.2")
+		var hold atomic.Bool
+		entered, release := make(chan struct{}, 1), make(chan struct{})
+		e.second.handler = func() (*metricspb.ExportMetricsServiceResponse, error) {
+			if hold.Load() {
+				entered <- struct{}{}
+				<-release
+			}
+			return ok()
+		}
+		e.send(10 * time.Second)
+		require.Positive(t, e.second.calls.Load())
+
+		// Round robin sends one of two consecutive exports to the second backend, where it blocks.
+		hold.Store(true)
+		var inFlightErr error
+		finished := make(chan struct{})
+		releaseOnce := sync.OnceFunc(func() { close(release) })
+		t.Cleanup(func() {
+			releaseOnce()
+			<-finished
+		})
+		go func() {
+			defer close(finished)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+			defer cancel()
+			var errs []error
+			for range 2 {
+				errs = append(errs, e.exp.Export(ctx, &metricspb.ExportMetricsServiceRequest{}))
+			}
+			inFlightErr = errors.Join(errs...)
+		}()
+		<-entered
+		hold.Store(false)
+
+		e.dns.set("10.0.0.1")
+		e.send(discoveryInterval)
+		settled := e.second.calls.Load()
+		e.send(discoveryInterval)
+		require.Equal(t, settled, e.second.calls.Load(), "removed backend kept receiving new traffic")
+
+		releaseOnce()
+		<-finished
+		require.NoError(t, inFlightErr, "in-flight request on the removed backend failed")
+	})
+}
+
+// After a scale-out, losing a known backend leaves the rest serving without failed exports.
+// Not parallel: swaps net.DefaultResolver (process-wide) and runs in a synctest bubble.
+func TestDownstreamDiscovery_RefreshThenBackendLossKeepsRemainingBackendsServing(t *testing.T) {
+	prewarmResolverConfig()
+	synctest.Test(t, func(t *testing.T) {
+		e := newDiscoveryEnv(t, ExporterOptions{BalancerName: "round_robin", RefreshInterval: discoveryInterval}, "10.0.0.1")
+		e.send(10 * time.Second)
+		e.dns.set("10.0.0.1", "10.0.0.2")
+		e.send(discoveryInterval)
+		before := e.second.calls.Load()
+		require.Positive(t, before)
+
+		e.first.srv.Stop()
+		failed := e.send(discoveryInterval)
+
+		require.Zero(t, failed)
+		require.Greater(t, e.second.calls.Load(), before)
+	})
+}
+
+// A backend that dies while still listed costs no failed exports, and is
+// dropped once DNS stops listing it.
+// Not parallel: swaps net.DefaultResolver (process-wide) and runs in a synctest bubble.
+func TestDownstreamDiscovery_RefreshDropsDeadListedBackendWithoutFailedExports(t *testing.T) {
+	prewarmResolverConfig()
+	synctest.Test(t, func(t *testing.T) {
+		e := newDiscoveryEnv(t, ExporterOptions{BalancerName: "round_robin", RefreshInterval: discoveryInterval}, "10.0.0.1", "10.0.0.2")
+		e.send(10 * time.Second)
+
+		e.first.srv.Stop()
+		failedListed := e.send(discoveryInterval)
+		e.dns.set("10.0.0.2")
+		failedDropped := e.send(discoveryInterval)
+
+		require.Zero(t, failedListed)
+		require.Zero(t, failedDropped)
+		require.EqualValues(t, 1, metricValue(t, "ingester_downstream_resolved_backends", nil))
+	})
+}
+
+// A failed re-resolve keeps the last good address list.
+// Not parallel: swaps net.DefaultResolver (process-wide) and runs in a synctest bubble.
+func TestDownstreamDiscovery_FailedRefreshKeepsLastGoodBackends(t *testing.T) {
+	prewarmResolverConfig()
+	synctest.Test(t, func(t *testing.T) {
+		e := newDiscoveryEnv(t, ExporterOptions{BalancerName: "round_robin", RefreshInterval: discoveryInterval}, "10.0.0.1", "10.0.0.2")
+		e.send(10 * time.Second)
+		dialsBefore := e.dns.dials.Load()
+		firstBefore, secondBefore := e.first.calls.Load(), e.second.calls.Load()
+
+		e.dns.down.Store(true)
+		failed := e.send(3 * discoveryInterval)
+
+		require.Greater(t, e.dns.dials.Load(), dialsBefore, "no re-resolve was attempted")
+		require.Zero(t, failed)
+		require.Greater(t, e.first.calls.Load(), firstBefore)
+		require.Greater(t, e.second.calls.Load(), secondBefore)
+	})
+}
+
+// A non-DNS target with a refresh interval connects as before and starts no resolver.
+// Not parallel: runs in a synctest bubble and reads process-wide metrics.
+func TestDownstreamDiscovery_RefreshIntervalLeavesNonDNSTargetUnchanged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := startScriptedBackend(t, ok)
+		resolved := metricValue(t, "ingester_downstream_resolved_backends", nil)
+		refreshed := metricValue(t, "ingester_downstream_last_refresh_timestamp_seconds", nil)
+		exp := exporterTo(t, b, &ExporterOptions{RefreshInterval: discoveryInterval})
+		closeConnOnCleanup(t, exp)
+
+		require.Zero(t, exportEvery(exp, time.Second, 2*discoveryInterval, time.Second))
+
+		require.Positive(t, b.calls.Load())
+		require.Equal(t, resolved, metricValue(t, "ingester_downstream_resolved_backends", nil))
+		require.Equal(t, refreshed, metricValue(t, "ingester_downstream_last_refresh_timestamp_seconds", nil))
+	})
+}
+
+// Without a balancer, a backend added to DNS gets no traffic: pick_first stays
+// on its working connection, whatever the refresh interval.
+// Not parallel: swaps net.DefaultResolver (process-wide) and runs in a synctest bubble.
+func TestDownstreamDiscovery_RefreshWithoutBalancerKeepsTrafficOnFirstBackend(t *testing.T) {
+	prewarmResolverConfig()
+	synctest.Test(t, func(t *testing.T) {
+		e := newDiscoveryEnv(t, ExporterOptions{RefreshInterval: discoveryInterval}, "10.0.0.1")
+		e.send(10 * time.Second)
+
+		e.dns.set("10.0.0.1", "10.0.0.2")
+		e.send(2 * discoveryInterval)
+
+		require.Positive(t, e.first.calls.Load())
+		require.Zero(t, e.second.calls.Load())
+	})
+}
+
+// Each refresh updates the resolved backend count and the last refresh time.
+// Not parallel: swaps net.DefaultResolver (process-wide), reads process-wide metrics and runs in a synctest bubble.
+func TestDownstreamDiscovery_RefreshReportsResolvedBackendsAndLastRefreshTime(t *testing.T) {
+	prewarmResolverConfig()
+	synctest.Test(t, func(t *testing.T) {
+		e := newDiscoveryEnv(t, ExporterOptions{BalancerName: "round_robin", RefreshInterval: discoveryInterval}, "10.0.0.1")
+		e.send(10 * time.Second)
+		require.EqualValues(t, 1, metricValue(t, "ingester_downstream_resolved_backends", nil))
+		first := metricValue(t, "ingester_downstream_last_refresh_timestamp_seconds", nil)
+		require.NotZero(t, first)
+
+		e.dns.set("10.0.0.1", "10.0.0.2")
+		e.send(discoveryInterval)
+
+		require.EqualValues(t, 2, metricValue(t, "ingester_downstream_resolved_backends", nil))
+		last := metricValue(t, "ingester_downstream_last_refresh_timestamp_seconds", nil)
+		require.GreaterOrEqual(t, last, first+float64(discoveryInterval/time.Second)-10)
+		require.LessOrEqual(t, last, float64(time.Now().Unix()))
+	})
+}
+
+// A backend added to DNS receives traffic within the shortest accepted refresh interval.
+// Not parallel: swaps net.DefaultResolver (process-wide) and runs in a synctest bubble.
+func TestDownstreamDiscovery_ShortestRefreshIntervalDiscoversWithinIt(t *testing.T) {
+	prewarmResolverConfig()
+	synctest.Test(t, func(t *testing.T) {
+		e := newDiscoveryEnv(t, ExporterOptions{BalancerName: "round_robin", RefreshInterval: minRefreshInterval}, "10.0.0.1")
+		e.send(time.Second)
+
+		e.dns.set("10.0.0.1", "10.0.0.2")
+		e.send(minRefreshInterval + 5*time.Second)
+
+		require.Positive(t, e.second.calls.Load())
 	})
 }
