@@ -3,6 +3,7 @@ package ingester
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -245,6 +246,15 @@ func TestExport_KeepsMetricNamedLikeAHistogramOrSummarySeries(t *testing.T) {
 	}
 }
 
+// statesOf answers every name with state.
+func statesOf(names []string, state otlppkg.MetricUsageState) map[string]otlppkg.MetricUsageState {
+	states := make(map[string]otlppkg.MetricUsageState, len(names))
+	for _, name := range names {
+		states[name] = state
+	}
+	return states
+}
+
 // testCache is a simple in-memory cache for testing
 type testCache struct {
 	states map[string]otlppkg.MetricUsageState
@@ -305,7 +315,7 @@ func TestExport_DBError_FailOpen(t *testing.T) {
 	mp := &mockUsageProvider{}
 	cfg := &config.Config{}
 	ing, err := NewOtlpIngester(cfg, mp)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	exp := &captureExporter{}
 	ing.SetExporter(exp)
@@ -399,7 +409,7 @@ func TestExport_UnevaluatedMetric_NotConfirmedUnused_IsKept(t *testing.T) {
 	mp := &mockUsageProvider{}
 	cfg := &config.Config{}
 	ing, err := NewOtlpIngester(cfg, mp)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	req := buildExportRequest(
 		buildGaugeMetric("brand_new_metric", 1),
@@ -434,7 +444,7 @@ func TestExport_WithCacheEnabled_AllMisses_HitsDB(t *testing.T) {
 		},
 	}
 	ing, err := NewOtlpIngester(cfg, mp)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	cache := newTestCache()
 	ing.SetMetricCache(cache)
@@ -451,9 +461,11 @@ func TestExport_WithCacheEnabled_AllMisses_HitsDB(t *testing.T) {
 	}, nil).Once()
 	misses := metricValue(t, "ingester_metric_cache_misses_total", map[string]string{})
 	lookups := metricValue(t, "ingester_processor_lookup_duration_seconds", map[string]string{"outcome": "ok"})
+	cacheWrites := metricValue(t, "ingester_metric_cache_write_seconds", map[string]string{})
 
 	_, err = ing.Export(context.Background(), req)
 	assert.NoError(t, err)
+	assert.Equal(t, cacheWrites+1, metricValue(t, "ingester_metric_cache_write_seconds", map[string]string{}))
 	assert.Equal(t, misses+2, metricValue(t, "ingester_metric_cache_misses_total", map[string]string{}))
 	assert.Equal(t, lookups+1, metricValue(t, "ingester_processor_lookup_duration_seconds", map[string]string{"outcome": "ok"}))
 
@@ -476,7 +488,7 @@ func TestExport_WithCacheEnabled_UsedHit_SkipsDB(t *testing.T) {
 		},
 	}
 	ing, err := NewOtlpIngester(cfg, mp)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	cache := newTestCache()
 	// Pre-populate cache with used state
@@ -525,7 +537,7 @@ func TestExport_WithCacheEnabled_UnusedHit_SkipsDB(t *testing.T) {
 		},
 	}
 	ing, err := NewOtlpIngester(cfg, mp)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	cache := newTestCache()
 	// Pre-populate cache with unused state
@@ -573,7 +585,7 @@ func TestExport_WithCacheError_FallsBackToDB(t *testing.T) {
 		},
 	}
 	ing, err := NewOtlpIngester(cfg, mp)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	// Create a cache that returns errors
 	ing.SetMetricCache(&scriptedCache{err: assert.AnError, setErr: assert.AnError})
@@ -666,11 +678,7 @@ type deadlineCache struct {
 func (c *deadlineCache) GetStates(ctx context.Context, names []string) (map[string]otlppkg.MetricUsageState, error) {
 	deadline, _ := ctx.Deadline()
 	c.reads = append(c.reads, deadline)
-	states := make(map[string]otlppkg.MetricUsageState, len(names))
-	for _, name := range names {
-		states[name] = otlppkg.StateUnknown
-	}
-	return states, nil
+	return statesOf(names, otlppkg.StateUnknown), nil
 }
 func (c *deadlineCache) SetStates(ctx context.Context, _ map[string]otlppkg.MetricUsageState) error {
 	deadline, _ := ctx.Deadline()
@@ -682,13 +690,44 @@ func (c *deadlineCache) Close() error {
 	return nil
 }
 
-// forwardedNames returns the names of the metrics exp forwarded, in order.
-func forwardedNames(exp *captureExporter) []string {
-	var names []string
-	for _, m := range exp.captured.ResourceMetrics[0].ScopeMetrics[0].Metrics {
-		names = append(names, m.GetName())
+// TestExport_SplitsLookupIntoChunksOfTheConfiguredSize verifies the names of
+// a request reach the database in batches of at most the configured chunk
+// size, with no empty batch when the count is an exact multiple.
+func TestExport_SplitsLookupIntoChunksOfTheConfiguredSize(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		metrics int
+		want    []int
+	}{
+		{name: "fewer names than a chunk", metrics: 1, want: []int{1}},
+		{name: "exactly one chunk", metrics: 2, want: []int{2}},
+		{name: "one name over a chunk", metrics: 3, want: []int{1, 2}},
+		{name: "exact multiple of the chunk size", metrics: 4, want: []int{2, 2}},
+		{name: "remainder chunk", metrics: 5, want: []int{1, 2, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sizes []int
+			mp := &mockUsageProvider{}
+			mp.On("GetSeriesMetadataByNames", mock.Anything, mock.Anything, "").
+				Run(func(args mock.Arguments) { sizes = append(sizes, len(args.Get(1).([]string))) }).
+				Return(nil, nil)
+			cfg := &config.Config{Ingester: config.IngesterConfig{
+				OTLP: config.OtlpIngesterConfig{LookupChunkSize: 2},
+			}}
+			ing, err := NewOtlpIngester(cfg, mp)
+			require.NoError(t, err)
+			ing.SetExporter(&captureExporter{})
+			metrics := make([]*metricspb.Metric, 0, tc.metrics)
+			for i := range tc.metrics {
+				metrics = append(metrics, buildGaugeMetric(fmt.Sprintf("metric_%d", i), 1))
+			}
+
+			_, err = ing.Export(context.Background(), buildExportRequest(metrics...))
+			require.NoError(t, err)
+
+			assert.ElementsMatch(t, tc.want, sizes)
+		})
 	}
-	return names
 }
 
 // TestExport_CacheAnswersEveryName_SkipsDB verifies a chunk the cache
@@ -1254,11 +1293,7 @@ func (c *sequenceCache) GetStates(_ context.Context, names []string) (map[string
 		state = c.states[c.reads]
 	}
 	c.reads++
-	out := make(map[string]otlppkg.MetricUsageState, len(names))
-	for _, name := range names {
-		out[name] = state
-	}
-	return out, nil
+	return statesOf(names, state), nil
 }
 
 func (c *sequenceCache) SetStates(context.Context, map[string]otlppkg.MetricUsageState) error {
@@ -1282,6 +1317,39 @@ func (c *hangingCache) SetStates(context.Context, map[string]otlppkg.MetricUsage
 }
 
 func (c *hangingCache) Close() error { return nil }
+
+// TestExport_LooksUpOnlyTheSeriesAMetricKindOwns verifies a lookup asks for
+// exactly the series each metric kind can produce: a summary its own name,
+// _count and _sum; a histogram also _bucket.
+func TestExport_LooksUpOnlyTheSeriesAMetricKindOwns(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		metric *metricspb.Metric
+		want   []string
+	}{
+		{name: "summary", metric: buildSummaryMetric("rpc_latency", 1), want: []string{"rpc_latency", "rpc_latency_count", "rpc_latency_sum"}},
+		{name: "histogram", metric: buildHistogramMetric("rpc_latency", 1), want: []string{"rpc_latency", "rpc_latency_bucket", "rpc_latency_count", "rpc_latency_sum"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dbNames []string
+			mp := &mockUsageProvider{}
+			mp.On("GetSeriesMetadataByNames", mock.Anything, mock.Anything, "").
+				Run(func(args mock.Arguments) { dbNames = append(dbNames, args.Get(1).([]string)...) }).
+				Return(nil, nil)
+			ing, err := NewOtlpIngester(&config.Config{}, mp)
+			require.NoError(t, err)
+			cache := &namesCache{testCache: newTestCache()}
+			ing.SetMetricCache(cache)
+			ing.SetExporter(&captureExporter{})
+
+			_, err = ing.Export(context.Background(), buildExportRequest(tc.metric))
+			require.NoError(t, err)
+
+			assert.ElementsMatch(t, tc.want, cache.read)
+			assert.ElementsMatch(t, tc.want, dbNames)
+		})
+	}
+}
 
 // captureLogs sends the default logger's records, at debug level and up, as
 // JSON without time to the returned buffer until t ends.
@@ -1425,4 +1493,83 @@ func canceledContext() (context.Context, context.CancelFunc) {
 
 func expiredContext() (context.Context, context.CancelFunc) {
 	return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+}
+
+// TestExport_NegativeCacheOperationTimeout_StillUsesCache verifies a negative
+// cache operation timeout still lets the usage lookup read and write back
+// the cache.
+func TestExport_NegativeCacheOperationTimeout_StillUsesCache(t *testing.T) {
+	mp := &mockUsageProvider{}
+	mp.On("GetSeriesMetadataByNames", mock.Anything, mock.Anything, "").
+		Return([]models.MetricMetadata{{Name: "some_metric"}}, nil)
+	cfg := &config.Config{Ingester: config.IngesterConfig{
+		Redis: config.RedisCacheConfig{OperationTimeout: -time.Second},
+	}}
+	ing, err := NewOtlpIngester(cfg, mp)
+	require.NoError(t, err)
+	cache := &liveCallsCache{}
+	ing.SetMetricCache(cache)
+	ing.SetExporter(&captureExporter{})
+
+	_, err = ing.Export(context.Background(), buildExportRequest(buildGaugeMetric("some_metric", 1)))
+	require.NoError(t, err)
+
+	assert.Equal(t, 1, cache.reads)
+	assert.Equal(t, 1, cache.writes)
+}
+
+// liveCallsCache counts the cache reads and writes whose context has not
+// expired, and answers every name as unknown.
+type liveCallsCache struct {
+	reads, writes int
+}
+
+func (c *liveCallsCache) GetStates(ctx context.Context, names []string) (map[string]otlppkg.MetricUsageState, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.reads++
+	return statesOf(names, otlppkg.StateUnknown), nil
+}
+func (c *liveCallsCache) SetStates(ctx context.Context, _ map[string]otlppkg.MetricUsageState) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.writes++
+	return nil
+}
+func (c *liveCallsCache) Close() error { return nil }
+
+// namesCache is a testCache that records the names of every read.
+type namesCache struct {
+	*testCache
+	read []string
+}
+
+func (c *namesCache) GetStates(ctx context.Context, names []string) (map[string]otlppkg.MetricUsageState, error) {
+	c.read = append(c.read, names...)
+	return c.testCache.GetStates(ctx, names)
+}
+
+// TestExport_UnnamedMetric_NotLookedUpButForwarded verifies a metric with no
+// name adds no name to the cache or database lookup and is still forwarded.
+func TestExport_UnnamedMetric_NotLookedUpButForwarded(t *testing.T) {
+	mp := &mockUsageProvider{}
+	var dbNames []string
+	mp.On("GetSeriesMetadataByNames", mock.Anything, mock.Anything, "").
+		Run(func(args mock.Arguments) { dbNames = append(dbNames, args.Get(1).([]string)...) }).
+		Return(nil, nil)
+	ing, err := NewOtlpIngester(&config.Config{}, mp)
+	require.NoError(t, err)
+	cache := &namesCache{testCache: newTestCache()}
+	ing.SetMetricCache(cache)
+	exp := &captureExporter{}
+	ing.SetExporter(exp)
+
+	_, err = ing.Export(context.Background(), buildExportRequest(buildGaugeMetric("named_metric", 1), buildGaugeMetric("", 1)))
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"named_metric"}, cache.read)
+	assert.Equal(t, []string{"named_metric"}, dbNames)
+	assert.Equal(t, []string{"named_metric", ""}, forwardedNames(exp))
 }

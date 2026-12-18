@@ -35,11 +35,6 @@ const (
 	defaultCatalogSeenTTL          = time.Hour
 	defaultGracefulShutdownTimeout = 30 * time.Second
 	defaultDownstreamTimeout       = 5 * time.Second
-	defaultLookupTimeout           = 2500 * time.Millisecond
-	minCacheTimeout                = 5 * time.Millisecond
-	// forwardReserve is the time of the incoming request's deadline the usage
-	// lookup leaves for forwarding downstream.
-	forwardReserve = time.Second
 )
 
 type OtlpIngester struct {
@@ -47,7 +42,7 @@ type OtlpIngester struct {
 	config *config.Config
 
 	forwarder *forwarder
-	lookups   *usageResolver
+	usage     *usageFilter
 	healthSrv *health.Server
 
 	allowedJobs map[string]struct{}
@@ -66,48 +61,17 @@ func NewOtlpIngester(config *config.Config, store Store) (*OtlpIngester, error) 
 
 	allowedJobs, deniedJobs := buildJobSets(config)
 
-	lookupChunkSize := 500 // default fallback
-	if config.Ingester.OTLP.LookupChunkSize > 0 {
-		lookupChunkSize = config.Ingester.OTLP.LookupChunkSize
-	}
-	operationTimeout := 200 * time.Millisecond
-	if config.Ingester.Redis.OperationTimeout > 0 {
-		operationTimeout = config.Ingester.Redis.OperationTimeout
-	}
-	lookupTimeout := defaultLookupTimeout
-	if config.Ingester.OTLP.LookupTimeout > 0 {
-		lookupTimeout = config.Ingester.OTLP.LookupTimeout
-	}
 	exportTimeout := defaultDownstreamTimeout
 	if config.Ingester.OTLP.DownstreamTimeout > 0 {
 		exportTimeout = config.Ingester.OTLP.DownstreamTimeout
 	}
 
-	// Initialize Redis cache if enabled
-	var metricCache MetricUsageCache
-	if config.Ingester.Redis.Enabled {
-		cache, err := NewRedisMetricUsageCache(config.Ingester.Redis)
-		if err != nil {
-			slog.Error("ingester.cache.init.failed", "err", err)
-		}
-		if cache != nil {
-			metricCache = cache
-			slog.Info("ingester.cache.enabled", "addr", config.Ingester.Redis.Addr, "used_ttl", config.Ingester.Redis.UsedTTL, "unused_ttl", config.Ingester.Redis.UnusedTTL, "used_only", config.Ingester.Redis.UsedOnly)
-		}
-	}
-
 	catalog := newCatalogSync(config, store)
 
 	return &OtlpIngester{
-		config:    config,
-		forwarder: &forwarder{timeout: exportTimeout},
-		lookups: &usageResolver{
-			cache:            metricCache,
-			store:            store,
-			chunkSize:        lookupChunkSize,
-			operationTimeout: operationTimeout,
-			timeout:          lookupTimeout,
-		},
+		config:      config,
+		forwarder:   &forwarder{timeout: exportTimeout},
+		usage:       newUsageFilter(config, store),
 		healthSrv:   health.NewServer(),
 		allowedJobs: allowedJobs,
 		deniedJobs:  deniedJobs,
@@ -198,7 +162,7 @@ func (i *OtlpIngester) Run(ctx context.Context) error {
 		i.catalog.flushOnShutdown(timeout)
 
 		i.forwarder.close()
-		i.lookups.close()
+		i.usage.close()
 		i.catalog.close()
 		if timedOut {
 			return ctx.Err()
@@ -288,18 +252,18 @@ func (i *OtlpIngester) Export(ctx context.Context, req *metricspb.ExportMetricsS
 		rpcServerDurationSeconds.With(labels).Observe(time.Since(start).Seconds())
 	}()
 
-	namesSet, histogramBases, summaryBases, catalogMetrics, beforeMetricsCount, seenDatapoints := i.collectNamesAndCounts(req)
+	metrics, seenDatapoints := collectNamesAndCounts(req)
 	if seenDatapoints > 0 {
 		receiverReceivedMetricPointsTotal.Add(float64(seenDatapoints))
 	}
 
-	if len(namesSet) == 0 {
+	if len(metrics) == 0 {
 		return &metricspb.ExportMetricsServiceResponse{}, nil
 	}
 
-	i.catalog.add(ctx, catalogMetrics)
+	i.catalog.add(ctx, metrics)
 
-	unused := i.lookups.newLookup(histogramBases, summaryBases).resolve(ctx, namesSet)
+	unused := i.usage.unusedMetrics(ctx, metrics)
 	slog.DebugContext(ctx, "ingester.unused_metrics.count", "count", len(unused))
 
 	dryRun := i.config.Ingester.DryRun
@@ -308,9 +272,9 @@ func (i *OtlpIngester) Export(ctx context.Context, req *metricspb.ExportMetricsS
 
 	if len(unused) > 0 {
 		if dryRun {
-			_, droppedDatapoints = i.countWouldDrop(req, unused, i.allowedJobs, i.deniedJobs)
+			droppedDatapoints = countWouldDrop(req, unused, i.allowedJobs, i.deniedJobs)
 		} else {
-			_, droppedDatapoints = i.filterUnused(req, unused, i.allowedJobs, i.deniedJobs, beforeMetricsCount)
+			droppedDatapoints = filterUnused(req, unused, i.allowedJobs, i.deniedJobs)
 		}
 		if droppedDatapoints > 0 {
 			processorDroppedMetricPointsTotal.With(prometheus.Labels{"reason": "unused_metric"}).Add(float64(droppedDatapoints))
@@ -332,7 +296,7 @@ func (i *OtlpIngester) Export(ctx context.Context, req *metricspb.ExportMetricsS
 func (i *OtlpIngester) SetExporter(exp MetricsExporter) { i.forwarder.setExporter(exp) }
 
 func (i *OtlpIngester) SetMetricCache(cache MetricUsageCache) {
-	i.lookups.setCache(cache)
+	i.usage.setCache(cache)
 }
 
 // IsReady reports whether the ingester is ready to serve OTLP traffic.
@@ -352,47 +316,22 @@ func (i *OtlpIngester) IsReady(ctx context.Context) bool {
 	return resp.Status == healthpb.HealthCheckResponse_SERVING
 }
 
-func (i *OtlpIngester) collectNamesAndCounts(req *metricspb.ExportMetricsServiceRequest) (map[string]struct{}, map[string]struct{}, map[string]struct{}, []*metricsv1pb.Metric, int64, int64) {
-	names := make(map[string]struct{})
-	histogramBases := make(map[string]struct{})
-	summaryBases := make(map[string]struct{})
-	var catalogMetrics []*metricsv1pb.Metric
-	var metricsCount int64
+// collectNamesAndCounts returns the metrics of req with a Prometheus name and
+// the number of datapoints of all its metrics, named or not.
+func collectNamesAndCounts(req *metricspb.ExportMetricsServiceRequest) ([]*metricsv1pb.Metric, int64) {
+	var named []*metricsv1pb.Metric
 	var datapoints int64
 	for _, rm := range req.ResourceMetrics {
 		for _, sm := range rm.ScopeMetrics {
-			metricsCount += int64(len(sm.Metrics))
 			for _, m := range sm.Metrics {
-				name := prometheusMetricName(m)
-				if name == "" {
-					datapoints += int64(countMetricDatapoints(m))
-					continue
-				}
-				names[name] = struct{}{}
-
-				if _, isHistogram := m.Data.(*metricsv1pb.Metric_Histogram); isHistogram {
-					// For histogram metrics, also collect derivative names used in Prometheus catalog
-					histogramBases[name] = struct{}{}
-					names[name+"_bucket"] = struct{}{}
-					names[name+"_count"] = struct{}{}
-					names[name+"_sum"] = struct{}{}
-				}
-
-				if _, isSummary := m.Data.(*metricsv1pb.Metric_Summary); isSummary {
-					summaryBases[name] = struct{}{}
-					names[name+"_count"] = struct{}{}
-					names[name+"_sum"] = struct{}{}
-				}
-
-				if i.catalog != nil {
-					catalogMetrics = append(catalogMetrics, m)
-				}
-
 				datapoints += int64(countMetricDatapoints(m))
+				if prometheusMetricName(m) != "" {
+					named = append(named, m)
+				}
 			}
 		}
 	}
-	return names, histogramBases, summaryBases, catalogMetrics, metricsCount, datapoints
+	return named, datapoints
 }
 
 func resolveJob(res *resourcepb.Resource) string {
@@ -429,39 +368,32 @@ func shouldDropUnused(res *resourcepb.Resource, metricName string, unused, allow
 	return isUnusedDropActive(resolveJob(res), allowed, denied)
 }
 
-func (i *OtlpIngester) countWouldDrop(req *metricspb.ExportMetricsServiceRequest, unused, allowed, denied map[string]struct{}) (int64, int64) {
-	var droppedMetrics int64
+// countWouldDrop returns the datapoints filterUnused would drop from req.
+func countWouldDrop(req *metricspb.ExportMetricsServiceRequest, unused, allowed, denied map[string]struct{}) int64 {
 	var droppedDatapoints int64
 	for _, rm := range req.ResourceMetrics {
 		for _, sm := range rm.ScopeMetrics {
 			for _, m := range sm.Metrics {
 				if name := prometheusMetricName(m); name != "" {
 					if shouldDropUnused(rm.Resource, name, unused, allowed, denied) {
-						droppedMetrics++
 						droppedDatapoints += int64(countMetricDatapoints(m))
 					}
 				}
 			}
 		}
 	}
-	return droppedMetrics, droppedDatapoints
+	return droppedDatapoints
 }
 
-func (i *OtlpIngester) filterUnused(req *metricspb.ExportMetricsServiceRequest, unused, allowed, denied map[string]struct{}, beforeMetricsCount int64) (int64, int64) {
+// filterUnused removes the unused metrics from req and returns the datapoints
+// dropped.
+func filterUnused(req *metricspb.ExportMetricsServiceRequest, unused, allowed, denied map[string]struct{}) int64 {
 	cfg := FilterConfig{
 		MetricKeep: func(ctx FilterContext) bool {
 			return !shouldDropUnused(ctx.Resource, prometheusMetricName(ctx.Metric), unused, allowed, denied)
 		},
 	}
-	droppedDatapoints := int64(FilterExport(req, cfg))
-	var afterMetricsCount int64
-	for _, rm := range req.ResourceMetrics {
-		for _, sm := range rm.ScopeMetrics {
-			afterMetricsCount += int64(len(sm.Metrics))
-		}
-	}
-	droppedMetrics := beforeMetricsCount - afterMetricsCount
-	return droppedMetrics, droppedDatapoints
+	return int64(FilterExport(req, cfg))
 }
 
 // FlushCatalog writes any metrics waiting for the catalog to the database.

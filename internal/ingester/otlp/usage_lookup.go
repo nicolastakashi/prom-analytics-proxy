@@ -12,18 +12,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// usageResolver resolves which metrics are unused from the cache, then the
-// database. It holds what a usageLookup uses: the cache (nil: none), the
-// store, the lookup chunk size, the cache operation timeout and the lookup
-// timeout.
-type usageResolver struct {
-	cache            MetricUsageCache
-	store            Store
-	chunkSize        int
-	operationTimeout time.Duration
-	timeout          time.Duration
-}
-
 // usageLookup is the usage lookup of one Export request. It asks the cache,
 // then the database, which series are unused, and decides which of the
 // request's metrics are. A histogram is unused only when its _bucket, _count
@@ -31,20 +19,11 @@ type usageResolver struct {
 // all are. A used series and an unknown one count alike: neither confirms a
 // metric unused.
 type usageLookup struct {
-	r              *usageResolver
+	f              *usageFilter
 	histogramBases map[string]struct{}
 	summaryBases   map[string]struct{}
 	unusedSeries   map[string]struct{}
 	databaseFailed bool // a database call failed; skip the database
-}
-
-func (r *usageResolver) newLookup(histogramBases, summaryBases map[string]struct{}) *usageLookup {
-	return &usageLookup{
-		r:              r,
-		histogramBases: histogramBases,
-		summaryBases:   summaryBases,
-		unusedSeries:   make(map[string]struct{}),
-	}
 }
 
 // resolve returns the metrics among names confirmed unused, looking each
@@ -52,10 +31,10 @@ func (r *usageResolver) newLookup(histogramBases, summaryBases map[string]struct
 // whole lookup, cache calls included, runs under the lookup timeout, capped
 // to leave forwardReserve of ctx's time.
 func (l *usageLookup) resolve(ctx context.Context, names map[string]struct{}) map[string]struct{} {
-	ctx, cancel := context.WithTimeout(ctx, l.r.lookupTimeout(ctx))
+	ctx, cancel := context.WithTimeout(ctx, l.f.lookupTimeout(ctx))
 	defer cancel()
 
-	chunkSize := l.r.chunkSize
+	chunkSize := l.f.chunkSize
 	batch := make([]string, 0, chunkSize)
 	flush := func() {
 		if len(batch) == 0 {
@@ -167,16 +146,16 @@ func hasBaseIn(bases map[string]struct{}, name string, suffixes ...string) bool 
 // failed read did not answer. Once ctx's deadline has expired, the cache is
 // not read and every name goes to the database.
 func (l *usageLookup) lookupCache(ctx context.Context, batch []string) (unused, toDB []string) {
-	if l.r.cache == nil || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	if l.f.cache == nil || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return nil, batch
 	}
 
-	cacheTimeout := l.r.cacheTimeout(ctx)
+	cacheTimeout := l.f.cacheTimeout(ctx)
 	cacheCtx, cancel := context.WithTimeout(ctx, cacheTimeout)
 	defer cancel()
 
 	cacheLookupStart := time.Now()
-	cacheStates, err := l.r.cache.GetStates(cacheCtx, batch)
+	cacheStates, err := l.f.cache.GetStates(cacheCtx, batch)
 	ingesterMetricCacheLookupSeconds.Observe(time.Since(cacheLookupStart).Seconds())
 	if err != nil {
 		recordCacheFailure(cacheCtx, cacheGet, err, cacheTimeout)
@@ -202,7 +181,7 @@ func (l *usageLookup) lookupDatabase(ctx context.Context, names []string) []stri
 		return nil
 	}
 	t0 := time.Now()
-	metas, err := l.r.store.GetSeriesMetadataByNames(ctx, names, "")
+	metas, err := l.f.store.GetSeriesMetadataByNames(ctx, names, "")
 	if err != nil {
 		l.databaseFailed = true
 		if errors.Is(err, errDatabaseUnavailable) {
@@ -231,36 +210,8 @@ func (l *usageLookup) lookupDatabase(ctx context.Context, names []string) []stri
 			cacheWriteBack[mm.Name] = StateUsed
 		}
 	}
-	l.r.writeBack(ctx, cacheWriteBack)
+	l.f.writeBack(ctx, cacheWriteBack)
 	return unused
-}
-
-// setCache replaces the cache; nil disables it.
-func (r *usageResolver) setCache(cache MetricUsageCache) { r.cache = cache }
-
-// close closes the cache, if any.
-func (r *usageResolver) close() {
-	if r.cache != nil {
-		_ = r.cache.Close()
-	}
-}
-
-// lookupTimeout returns the lookup timeout, capped at the time ctx has left
-// less forwardReserve; zero or negative when ctx has no more than that left.
-func (r *usageResolver) lookupTimeout(ctx context.Context) time.Duration {
-	timeout := r.timeout
-	if deadline, ok := ctx.Deadline(); ok {
-		timeout = min(timeout, time.Until(deadline)-forwardReserve)
-	}
-	return timeout
-}
-
-// cacheTimeout returns the cache operation timeout, capped at a tenth of the
-// time the usage lookup's ctx has left; the cap is at least minCacheTimeout.
-// That ctx always has a deadline.
-func (r *usageResolver) cacheTimeout(ctx context.Context) time.Duration {
-	deadline, _ := ctx.Deadline()
-	return min(r.operationTimeout, max(time.Until(deadline)/10, minCacheTimeout))
 }
 
 // recordCacheFailure logs and counts a cache call that failed with err under
@@ -335,24 +286,6 @@ func partitionCacheResults(batch []string, cacheStates map[string]MetricUsageSta
 	}
 	usageResolutionsTotal.WithLabelValues(sourceCache).Add(float64(hits))
 	return unused, toDB
-}
-
-// writeBack writes states read from the database back to the cache
-// (best-effort).
-func (r *usageResolver) writeBack(ctx context.Context, cacheWriteBack map[string]MetricUsageState) {
-	if r.cache == nil || len(cacheWriteBack) == 0 {
-		return
-	}
-
-	cacheTimeout := r.cacheTimeout(ctx)
-	cacheCtx, cancel := context.WithTimeout(ctx, cacheTimeout)
-	defer cancel()
-
-	cacheWriteStart := time.Now()
-	if err := r.cache.SetStates(cacheCtx, cacheWriteBack); err != nil {
-		recordCacheFailure(cacheCtx, cacheSet, err, cacheTimeout)
-	}
-	ingesterMetricCacheWriteSeconds.Observe(time.Since(cacheWriteStart).Seconds())
 }
 
 // metricMetadataUnused reports whether mm is confirmed unused. This must be
