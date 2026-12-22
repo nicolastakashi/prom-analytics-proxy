@@ -48,9 +48,8 @@ type MetricsExporter interface {
 }
 
 type otlpExporter struct {
-	protocol string
-	client   metricspb.MetricsServiceClient
-	conn     *grpc.ClientConn
+	client metricspb.MetricsServiceClient
+	conn   *grpc.ClientConn
 }
 
 type RetryPolicy struct {
@@ -70,6 +69,9 @@ type ExporterOptions struct {
 	ConnectBaseDelay    time.Duration
 	ConnectMaxDelay     time.Duration
 	ConnectMultiplier   float64
+
+	// dialOptions are appended to the client's dial options.
+	dialOptions []grpc.DialOption
 }
 
 func defaultExporterOptions() ExporterOptions {
@@ -127,10 +129,11 @@ func buildServiceConfigJSON(o ExporterOptions) (string, error) {
 	return string(b), nil
 }
 
-func NewOTLPExporter(endpoint string, protocol string, opts *ExporterOptions) (MetricsExporter, error) {
+// mergeExporterOptions overlays the non-zero fields of opts on the defaults.
+func mergeExporterOptions(opts *ExporterOptions) ExporterOptions {
 	o := defaultExporterOptions()
 	if opts != nil {
-		// Merge provided options with defaults so Retry policy remains valid
+		o.dialOptions = opts.dialOptions
 		if opts.MaxSendMsgSizeBytes > 0 {
 			o.MaxSendMsgSizeBytes = opts.MaxSendMsgSizeBytes
 		}
@@ -168,6 +171,11 @@ func NewOTLPExporter(endpoint string, protocol string, opts *ExporterOptions) (M
 			o.ConnectMultiplier = opts.ConnectMultiplier
 		}
 	}
+	return o
+}
+
+func NewOTLPExporter(endpoint string, opts *ExporterOptions) (MetricsExporter, error) {
+	o := mergeExporterOptions(opts)
 	serviceConfig, err := buildServiceConfigJSON(o)
 	if err != nil {
 		return nil, err
@@ -181,30 +189,20 @@ func NewOTLPExporter(endpoint string, protocol string, opts *ExporterOptions) (M
 			MaxDelay:   o.ConnectMaxDelay,
 		},
 	}
-	conn, err := grpc.NewClient(
-		endpoint,
+	dialOptions := append([]grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultServiceConfig(serviceConfig),
 		grpc.WithDefaultCallOptions(
-			grpc.MaxCallSendMsgSize(func() int {
-				if o.MaxSendMsgSizeBytes > 0 {
-					return o.MaxSendMsgSizeBytes
-				}
-				return 10 * 1024 * 1024
-			}()),
-			grpc.MaxCallRecvMsgSize(func() int {
-				if o.MaxRecvMsgSizeBytes > 0 {
-					return o.MaxRecvMsgSizeBytes
-				}
-				return 10 * 1024 * 1024
-			}()),
+			grpc.MaxCallSendMsgSize(o.MaxSendMsgSizeBytes),
+			grpc.MaxCallRecvMsgSize(o.MaxRecvMsgSizeBytes),
 		),
 		grpc.WithConnectParams(connectParams),
-	)
+	}, o.dialOptions...)
+	conn, err := grpc.NewClient(endpoint, dialOptions...)
 	if err != nil {
 		return nil, err
 	}
-	return &otlpExporter{protocol: protocol, client: metricspb.NewMetricsServiceClient(conn), conn: conn}, nil
+	return &otlpExporter{client: metricspb.NewMetricsServiceClient(conn), conn: conn}, nil
 }
 
 func (e *otlpExporter) Export(ctx context.Context, req *metricspb.ExportMetricsServiceRequest) error {
@@ -226,10 +224,7 @@ func (e *otlpExporter) Export(ctx context.Context, req *metricspb.ExportMetricsS
 }
 
 func (e *otlpExporter) Close() error {
-	if e.conn != nil {
-		return e.conn.Close()
-	}
-	return nil
+	return e.conn.Close()
 }
 
 // forwarder sends requests to the downstream endpoint under a timeout,
@@ -278,7 +273,13 @@ func initDownstreamExporter(cfg *config.Config) (MetricsExporter, error) {
 	if downstreamEndpoint == "" {
 		return nil, nil
 	}
-	return NewOTLPExporter(downstreamEndpoint, cfg.Ingester.Protocol, &ExporterOptions{
+	opts := downstreamExporterOptions(cfg)
+	return NewOTLPExporter(downstreamEndpoint, &opts)
+}
+
+// downstreamExporterOptions maps the downstream settings in cfg to exporter options.
+func downstreamExporterOptions(cfg *config.Config) ExporterOptions {
+	return ExporterOptions{
 		MaxSendMsgSizeBytes: cfg.Ingester.OTLP.DownstreamGRPCMaxSendMsgSizeBytes,
 		MaxRecvMsgSizeBytes: cfg.Ingester.OTLP.DownstreamGRPCMaxRecvMsgSizeBytes,
 		BalancerName:        cfg.Ingester.OTLP.BalancerName,
@@ -293,7 +294,7 @@ func initDownstreamExporter(cfg *config.Config) (MetricsExporter, error) {
 		ConnectBaseDelay:  cfg.Ingester.OTLP.DownstreamConnectBaseDelay,
 		ConnectMaxDelay:   cfg.Ingester.OTLP.DownstreamConnectMaxDelay,
 		ConnectMultiplier: cfg.Ingester.OTLP.DownstreamConnectBackoffMultiplier,
-	})
+	}
 }
 
 func computeExportTimeout(ctx context.Context, base time.Duration) time.Duration {
