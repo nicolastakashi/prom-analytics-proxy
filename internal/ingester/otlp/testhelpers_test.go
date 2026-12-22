@@ -79,13 +79,16 @@ func dialBufconnBy(pick func(addr string) (*bufconn.Listener, error)) grpc.DialO
 }
 
 // exportEvery exports an empty request every period for span, each call bounded
-// by perCall, ignoring errors. It sleeps, so it suits a synctest bubble.
-func exportEvery(exp MetricsExporter, period, span, perCall time.Duration) {
+// by perCall, and returns how many failed. It sleeps, so it suits a synctest bubble.
+func exportEvery(exp MetricsExporter, period, span, perCall time.Duration) (failed int) {
 	for end := time.Now().Add(span); time.Now().Before(end); time.Sleep(period) {
 		ctx, cancel := context.WithTimeout(context.Background(), perCall)
-		_ = exp.Export(ctx, &metricspb.ExportMetricsServiceRequest{})
+		if exp.Export(ctx, &metricspb.ExportMetricsServiceRequest{}) != nil {
+			failed++
+		}
 		cancel()
 	}
+	return failed
 }
 
 // closeConnOnCleanup closes exp's connection directly, so a faulty Close fails
