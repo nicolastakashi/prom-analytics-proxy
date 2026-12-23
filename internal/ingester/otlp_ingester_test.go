@@ -458,21 +458,26 @@ func TestExport_DownstreamTimeout(t *testing.T) {
 	}
 }
 
-// TestExport_UnavailableIsNotRetriedByIngester verifies a forward failing with
-// Unavailable is sent once and the error returned: retrying is the exporter's
-// gRPC retry policy's job.
-func TestExport_UnavailableIsNotRetriedByIngester(t *testing.T) {
-	mp := &mockUsageProvider{}
-	mp.On("GetSeriesMetadataByNames", mock.Anything, mock.Anything, "").Return(nil, nil)
-	ing, err := NewOtlpIngester(&config.Config{}, mp)
-	require.NoError(t, err)
-	exp := &deadlineExporter{errs: []error{status.Error(codes.Unavailable, "downstream unavailable")}}
-	ing.SetExporter(exp)
+// TestExport_ForwardTimeoutReturnsError verifies that when the downstream does
+// not answer within the forward timeout, retries included, Export returns
+// DeadlineExceeded to the sender once the timeout expires.
+func TestExport_ForwardTimeoutReturnsError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mp := &mockUsageProvider{}
+		mp.On("GetSeriesMetadataByNames", mock.Anything, mock.Anything, "").Return(nil, nil)
+		cfg := &config.Config{Ingester: config.IngesterConfig{OTLP: config.OtlpIngesterConfig{
+			DownstreamTimeout: 100 * time.Millisecond,
+		}}}
+		ing, err := NewOtlpIngester(cfg, mp)
+		require.NoError(t, err)
+		ing.SetExporter(&unresponsiveExporter{})
 
-	_, err = ing.Export(context.Background(), buildExportRequest(buildGaugeMetric("some_metric", 1)))
+		start := time.Now()
+		_, err = ing.Export(context.Background(), buildExportRequest(buildGaugeMetric("some_metric", 1)))
 
-	assert.Equal(t, codes.Unavailable, status.Code(err))
-	assert.Len(t, exp.deadlines, 1)
+		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+		assert.Equal(t, 100*time.Millisecond, time.Since(start))
+	})
 }
 
 // TestExport_ForwardOutcome verifies each request is counted under the gRPC
@@ -589,6 +594,16 @@ func (d *deadlineExporter) Export(ctx context.Context, _ *colmetricspb.ExportMet
 	return err
 }
 func (d *deadlineExporter) Close() error { return nil }
+
+// unresponsiveExporter never answers: like a gRPC client, it returns the
+// status of the context's error once the context is done.
+type unresponsiveExporter struct{}
+
+func (unresponsiveExporter) Export(ctx context.Context, _ *colmetricspb.ExportMetricsServiceRequest) error {
+	<-ctx.Done()
+	return status.FromContextError(ctx.Err()).Err()
+}
+func (unresponsiveExporter) Close() error { return nil }
 
 func runPostgres(t *testing.T) (db.Provider, func()) {
 	t.Helper()

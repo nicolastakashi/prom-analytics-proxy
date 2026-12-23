@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	metricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
@@ -15,6 +16,7 @@ import (
 	"google.golang.org/grpc/backoff"
 	_ "google.golang.org/grpc/balancer/roundrobin"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 )
 
@@ -180,27 +182,25 @@ func NewOTLPExporter(endpoint string, protocol string, opts *ExporterOptions) (M
 			MaxDelay:   o.ConnectMaxDelay,
 		},
 	}
-	sendLimit := 10 * 1024 * 1024
-	if o.MaxSendMsgSizeBytes > 0 {
-		sendLimit = o.MaxSendMsgSizeBytes
-	}
 	conn, err := grpc.NewClient(
 		endpoint,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultServiceConfig(serviceConfig),
 		grpc.WithDefaultCallOptions(
-			grpc.MaxCallSendMsgSize(sendLimit),
+			grpc.MaxCallSendMsgSize(o.MaxSendMsgSizeBytes),
 			// grpc-go only retries requests that fit its replay buffer (256 KiB
 			// by default); size it to the send limit so large batches still retry.
-			grpc.MaxRetryRPCBufferSize(sendLimit),
-			grpc.MaxCallRecvMsgSize(func() int {
-				if o.MaxRecvMsgSizeBytes > 0 {
-					return o.MaxRecvMsgSizeBytes
-				}
-				return 10 * 1024 * 1024
-			}()),
+			// The limit is per RPC, and grpc-go buffers each request even with
+			// retries disabled, for transparent retries, so every concurrent
+			// forward can hold up to the send limit in memory.
+			// MaxRetryRPCBufferSize is experimental in grpc-go: an upgrade can
+			// change or remove it. TestForwarder_UnavailableAttemptsFollowRetryPolicy
+			// catches it no longer taking effect.
+			grpc.MaxRetryRPCBufferSize(o.MaxSendMsgSizeBytes),
+			grpc.MaxCallRecvMsgSize(o.MaxRecvMsgSizeBytes),
 		),
 		grpc.WithConnectParams(connectParams),
+		grpc.WithStatsHandler(retryCounter{}),
 	)
 	if err != nil {
 		return nil, err
@@ -210,7 +210,7 @@ func NewOTLPExporter(endpoint string, protocol string, opts *ExporterOptions) (M
 
 func (e *otlpExporter) Export(ctx context.Context, req *metricspb.ExportMetricsServiceRequest) error {
 	start := time.Now()
-	_, err := e.client.Export(ctx, req)
+	_, err := e.client.Export(context.WithValue(ctx, attemptsKey{}, new(atomic.Int32)), req)
 	code := "OK"
 	if err != nil {
 		code = status.Code(err).String()
@@ -233,9 +233,51 @@ func (e *otlpExporter) Close() error {
 	return nil
 }
 
-// forwarder sends requests to the downstream endpoint under a timeout. Retries
-// are left to the exporter's gRPC retry policy. A forwarder without an exporter
-// has no downstream.
+// attemptsKey keys the number of attempts an Export call has ended.
+type attemptsKey struct{}
+
+// transparentKey keys whether an attempt is a transparent retry.
+type transparentKey struct{}
+
+// retryCounter counts in ingester_exporter_retries_total every attempt of an
+// Export call after its first, made by the gRPC retry policy. It counts
+// attempts as they end: grpc-go begins, and discards unended, an extra attempt
+// when a retry follows a failure to create the stream. Transparent retries,
+// which grpc-go makes on its own for a request that never reached the server,
+// are not counted, except one made when stream creation fails, which grpc-go
+// reports like a policy retry.
+type retryCounter struct{}
+
+func (retryCounter) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	if _, ok := ctx.Value(attemptsKey{}).(*atomic.Int32); !ok {
+		return ctx
+	}
+	return context.WithValue(ctx, transparentKey{}, new(atomic.Bool))
+}
+
+func (retryCounter) HandleRPC(ctx context.Context, s stats.RPCStats) {
+	transparent, ok := ctx.Value(transparentKey{}).(*atomic.Bool)
+	if !ok {
+		return
+	}
+	switch s := s.(type) {
+	case *stats.Begin:
+		transparent.Store(s.IsTransparentRetryAttempt)
+	case *stats.End:
+		if n := ctx.Value(attemptsKey{}).(*atomic.Int32); !transparent.Load() && n.Add(1) > 1 {
+			exporterRetriesTotal.Inc()
+		}
+	}
+}
+
+func (retryCounter) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context { return ctx }
+
+func (retryCounter) HandleConn(context.Context, stats.ConnStats) {}
+
+// forwarder sends requests to the downstream endpoint under a timeout that
+// covers the whole forward: every attempt of the exporter's gRPC retry policy
+// and every backoff wait between them. A forwarder without an exporter has no
+// downstream.
 type forwarder struct {
 	exporter MetricsExporter
 	timeout  time.Duration

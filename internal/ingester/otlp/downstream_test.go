@@ -120,17 +120,59 @@ func (s *countingMetricsServer) Export(context.Context, *metricspb.ExportMetrics
 }
 
 // TestForwarder_UnavailableAttemptsFollowRetryPolicy verifies a downstream that
-// keeps answering Unavailable sees MaxAttempts calls per forward, not more.
+// keeps answering Unavailable sees maxAttempts calls per forward, not more, and
+// that ingester_exporter_retries_total counts the maxAttempts-1 retries, also
+// when the downstream cannot be reached at all.
 func TestForwarder_UnavailableAttemptsFollowRetryPolicy(t *testing.T) {
+	t.Parallel()
+	const maxAttempts = 2
+	// Subtests run in sequence: they share the process-wide retries counter.
 	for _, tc := range []struct {
-		name string
-		size int
-	}{{"small", 0}, {"over 256 KiB", 300 << 10}} {
-		t.Run(tc.name, func(t *testing.T) { testUnavailableAttempts(t, tc.size) })
+		name        string
+		size        int
+		unreachable bool
+	}{{name: "small"}, {name: "over 256 KiB", size: 300 << 10}, {name: "unreachable", unreachable: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			srv := grpc.NewServer()
+			counter := &countingMetricsServer{}
+			metricspb.RegisterMetricsServiceServer(srv, counter)
+			if tc.unreachable {
+				require.NoError(t, lis.Close())
+			} else {
+				go func() { _ = srv.Serve(lis) }()
+			}
+			defer srv.Stop()
+
+			exp, err := NewOTLPExporter(lis.Addr().String(), "grpc", &ExporterOptions{
+				Retry: RetryPolicy{MaxAttempts: maxAttempts, InitialBackoff: time.Millisecond, MaxBackoff: 5 * time.Millisecond, BackoffMultiplier: 1.6, RetryableStatusCodes: []string{"UNAVAILABLE"}},
+			})
+			require.NoError(t, err)
+			defer func() { _ = exp.Close() }()
+
+			f := &forwarder{exporter: exp, timeout: 5 * time.Second}
+			req := &metricspb.ExportMetricsServiceRequest{}
+			if tc.size > 0 {
+				req.ResourceMetrics = []*mpb.ResourceMetrics{{SchemaUrl: strings.Repeat("x", tc.size)}}
+			}
+			retries := metricValue(t, "ingester_exporter_retries_total", map[string]string{})
+			err = f.forward(context.Background(), req)
+
+			assert.Equal(t, codes.Unavailable, status.Code(err))
+			if !tc.unreachable {
+				assert.EqualValues(t, maxAttempts, counter.calls.Load())
+			}
+			assert.Equal(t, retries+maxAttempts-1, metricValue(t, "ingester_exporter_retries_total", map[string]string{}))
+		})
 	}
 }
 
-func testUnavailableAttempts(t *testing.T, size int) {
+// TestForwarder_TimeoutEndsRetryWait verifies that when the forward timeout
+// expires while the gRPC retry policy waits to retry, the forward returns
+// DeadlineExceeded without another attempt.
+func TestForwarder_TimeoutEndsRetryWait(t *testing.T) {
+	t.Parallel()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	srv := grpc.NewServer()
@@ -140,18 +182,14 @@ func testUnavailableAttempts(t *testing.T, size int) {
 	defer srv.Stop()
 
 	exp, err := NewOTLPExporter(lis.Addr().String(), "grpc", &ExporterOptions{
-		Retry: RetryPolicy{MaxAttempts: 2, InitialBackoff: time.Millisecond, MaxBackoff: 5 * time.Millisecond, BackoffMultiplier: 1.6, RetryableStatusCodes: []string{"UNAVAILABLE"}},
+		Retry: RetryPolicy{MaxAttempts: 2, InitialBackoff: time.Minute, MaxBackoff: time.Minute, BackoffMultiplier: 1.6, RetryableStatusCodes: []string{"UNAVAILABLE"}},
 	})
 	require.NoError(t, err)
 	defer func() { _ = exp.Close() }()
 
-	f := &forwarder{exporter: exp, timeout: 5 * time.Second}
-	req := &metricspb.ExportMetricsServiceRequest{}
-	if size > 0 {
-		req.ResourceMetrics = []*mpb.ResourceMetrics{{SchemaUrl: strings.Repeat("x", size)}}
-	}
-	err = f.forward(context.Background(), req)
+	f := &forwarder{exporter: exp, timeout: 200 * time.Millisecond}
+	err = f.forward(context.Background(), &metricspb.ExportMetricsServiceRequest{})
 
-	assert.Equal(t, codes.Unavailable, status.Code(err))
-	assert.EqualValues(t, 2, counter.calls.Load())
+	assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	assert.EqualValues(t, 1, counter.calls.Load())
 }
