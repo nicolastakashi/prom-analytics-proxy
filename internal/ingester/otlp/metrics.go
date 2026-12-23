@@ -82,14 +82,6 @@ var (
 		},
 	)
 
-	// Exporter metrics (downstream forwarding health/backpressure)
-	exporterRetriesTotal = promauto.NewCounter(
-		prometheus.CounterOpts{
-			Name: "ingester_exporter_retries_total",
-			Help: "Total number of downstream exporter retries",
-		},
-	)
-
 	// Cache metrics
 	ingesterMetricCacheHitsTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
