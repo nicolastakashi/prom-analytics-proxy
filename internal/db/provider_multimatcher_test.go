@@ -82,9 +82,9 @@ func TestPostgreSQL_MetricReads_FindNameInAnyPosition(t *testing.T) {
 	assertMetricReadsCountOnce(t, postgreSQLTestBackend, map[string]string{"job": "x"}, map[string]string{"__name__": "multi_metric"})
 }
 
-// testRefreshCountsRepeatedNameOnce verifies a metric selected twice by one
-// query is credited one query.
-func testRefreshCountsRepeatedNameOnce(t *testing.T, b testBackend) {
+// testRefreshCountsEachSelectorReference verifies a metric selected twice by
+// one query is credited once per selector.
+func testRefreshCountsEachSelectorReference(t *testing.T, b testBackend) {
 	p := b.newProvider(t)
 
 	mustUpsertCatalog(t, p, []MetricCatalogItem{{Name: "repeated_metric", Type: "gauge", Help: "h"}})
@@ -94,17 +94,17 @@ func testRefreshCountsRepeatedNameOnce(t *testing.T, b testBackend) {
 
 	require.NoError(t, p.RefreshMetricsUsageSummary(context.Background(), mustTimeRange(t, now.Add(-time.Hour), now)))
 
-	assert.Equal(t, summaryRow{Query: 1}, mustSummaryRow(t, b, p, "repeated_metric"))
+	assert.Equal(t, summaryRow{Query: 2}, mustSummaryRow(t, b, p, "repeated_metric"))
 }
 
-func TestPostgreSQL_RefreshMetricsUsageSummary_CountsRepeatedNameOnce(t *testing.T) {
+func TestPostgreSQL_RefreshMetricsUsageSummary_CountsEachSelectorReference(t *testing.T) {
 	t.Parallel()
-	testRefreshCountsRepeatedNameOnce(t, postgreSQLTestBackend)
+	testRefreshCountsEachSelectorReference(t, postgreSQLTestBackend)
 }
 
-func TestSQLite_RefreshMetricsUsageSummary_CountsRepeatedNameOnce(t *testing.T) {
+func TestSQLite_RefreshMetricsUsageSummary_CountsEachSelectorReference(t *testing.T) {
 	t.Parallel()
-	testRefreshCountsRepeatedNameOnce(t, sqliteTestBackend)
+	testRefreshCountsEachSelectorReference(t, sqliteTestBackend)
 }
 
 // testMetricReadsAverageEachQueryOnce verifies the metric-scoped latency
@@ -173,4 +173,96 @@ func TestPostgreSQL_MetricReads_FilterByFingerprint(t *testing.T) {
 func TestSQLite_MetricReads_FilterByFingerprint(t *testing.T) {
 	t.Parallel()
 	testMetricReadsFilterByFingerprint(t, sqliteTestBackend)
+}
+
+// testRefreshCreditsEverySelector verifies a query selecting several metrics
+// credits each, with no rule or dashboard usage needed to count as used.
+func testRefreshCreditsEverySelector(t *testing.T, b testBackend) {
+	p := b.newProvider(t)
+
+	mustUpsertCatalog(t, p, []MetricCatalogItem{
+		{Name: "num_metric", Type: "counter", Help: "h"},
+		{Name: "den_metric", Type: "counter", Help: "h"},
+	})
+	now := time.Now().UTC()
+	mustInsertQueries(t, p, []Query{multiMatcherQuery(now.Add(-time.Minute),
+		map[string]string{"__name__": "num_metric"}, map[string]string{"__name__": "den_metric"})})
+
+	require.NoError(t, p.RefreshMetricsUsageSummary(context.Background(), mustTimeRange(t, now.Add(-time.Hour), now)))
+
+	for _, name := range []string{"num_metric", "den_metric"} {
+		assert.Equal(t, summaryRow{Query: 1}, mustSummaryRow(t, b, p, name), name)
+		assert.False(t, summaryLastQueriedAt(t, p, name).IsZero(), "%s last_queried_at set", name)
+	}
+}
+
+func TestPostgreSQL_RefreshMetricsUsageSummary_CreditsEverySelector(t *testing.T) {
+	t.Parallel()
+	testRefreshCreditsEverySelector(t, postgreSQLTestBackend)
+}
+
+func TestSQLite_RefreshMetricsUsageSummary_CreditsEverySelector(t *testing.T) {
+	t.Parallel()
+	testRefreshCreditsEverySelector(t, sqliteTestBackend)
+}
+
+// testRefreshCreditsNameInThirdPosition verifies a metric selected after two
+// matchers without a name is credited.
+func testRefreshCreditsNameInThirdPosition(t *testing.T, b testBackend) {
+	p := b.newProvider(t)
+
+	mustUpsertCatalog(t, p, []MetricCatalogItem{{Name: "late_metric", Type: "gauge", Help: "h"}})
+	now := time.Now().UTC()
+	mustInsertQueries(t, p, []Query{multiMatcherQuery(now.Add(-time.Minute),
+		map[string]string{"job": "x"}, map[string]string{"env": "y"}, map[string]string{"__name__": "late_metric"})})
+
+	require.NoError(t, p.RefreshMetricsUsageSummary(context.Background(), mustTimeRange(t, now.Add(-time.Hour), now)))
+
+	assert.Equal(t, summaryRow{Query: 1}, mustSummaryRow(t, b, p, "late_metric"))
+	assert.False(t, summaryLastQueriedAt(t, p, "late_metric").IsZero(), "last_queried_at set")
+}
+
+func TestPostgreSQL_RefreshMetricsUsageSummary_CreditsNameInThirdPosition(t *testing.T) {
+	t.Parallel()
+	testRefreshCreditsNameInThirdPosition(t, postgreSQLTestBackend)
+}
+
+func TestSQLite_RefreshMetricsUsageSummary_CreditsNameInThirdPosition(t *testing.T) {
+	t.Parallel()
+	testRefreshCreditsNameInThirdPosition(t, sqliteTestBackend)
+}
+
+// testRefreshCountsSelectorReferencesAcrossShapes verifies a metric's count is
+// its number of selector references, whatever the position or the other
+// metrics the same query selects.
+func testRefreshCountsSelectorReferencesAcrossShapes(t *testing.T, b testBackend) {
+	p := b.newProvider(t)
+
+	mustUpsertCatalog(t, p, []MetricCatalogItem{
+		{Name: "shared_metric", Type: "counter", Help: "h"},
+		{Name: "partner_metric", Type: "counter", Help: "h"},
+	})
+	now := time.Now().UTC()
+	mustInsertQueries(t, p, []Query{
+		instantQuery(now.Add(-3*time.Minute), "shared_metric"),
+		multiMatcherQuery(now.Add(-2*time.Minute),
+			map[string]string{"__name__": "shared_metric"}, map[string]string{"__name__": "partner_metric"}),
+		multiMatcherQuery(now.Add(-time.Minute),
+			map[string]string{"job": "x"}, map[string]string{"__name__": "shared_metric"}),
+	})
+
+	require.NoError(t, p.RefreshMetricsUsageSummary(context.Background(), mustTimeRange(t, now.Add(-time.Hour), now)))
+
+	assert.Equal(t, summaryRow{Query: 3}, mustSummaryRow(t, b, p, "shared_metric"), "shared_metric")
+	assert.Equal(t, summaryRow{Query: 1}, mustSummaryRow(t, b, p, "partner_metric"), "partner_metric")
+}
+
+func TestPostgreSQL_RefreshMetricsUsageSummary_CountsSelectorReferencesAcrossShapes(t *testing.T) {
+	t.Parallel()
+	testRefreshCountsSelectorReferencesAcrossShapes(t, postgreSQLTestBackend)
+}
+
+func TestSQLite_RefreshMetricsUsageSummary_CountsSelectorReferencesAcrossShapes(t *testing.T) {
+	t.Parallel()
+	testRefreshCountsSelectorReferencesAcrossShapes(t, sqliteTestBackend)
 }
