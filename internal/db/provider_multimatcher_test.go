@@ -25,9 +25,10 @@ func nonZeroTrendValues(t *testing.T, p Provider, tr TimeRange, metric, fingerpr
 }
 
 // assertMetricReadsCountOnce verifies the metric-scoped reads count exactly
-// one query for multi_metric when its query holds the given selector
-// references, and exclude another metric's query.
-func assertMetricReadsCountOnce(t *testing.T, b testBackend, matchers ...map[string]string) {
+// one query for name when its query holds the given selector references, and
+// exclude another metric's query and one that only holds name as another
+// selector reference's value.
+func assertMetricReadsCountOnce(t *testing.T, b testBackend, name string, matchers ...map[string]string) {
 	t.Helper()
 	ctx := context.Background()
 	p := b.newProvider(t)
@@ -35,25 +36,27 @@ func assertMetricReadsCountOnce(t *testing.T, b testBackend, matchers ...map[str
 	now := time.Now().UTC().Truncate(time.Minute)
 	q := multiMatcherQuery(now, matchers...)
 	q.Duration = 20 * time.Millisecond
-	mustInsertQueries(t, p, []Query{q, instantQuery(now, "other_metric")})
+	decoy := multiMatcherQuery(now, map[string]string{"job": name}, map[string]string{"__name__": "decoy_metric"})
+	decoy.QueryParam = "decoy_query"
+	mustInsertQueries(t, p, []Query{q, instantQuery(now, "other_metric"), decoy})
 
 	tr := mustTimeRange(t, now.Add(-10*time.Minute), now.Add(10*time.Minute))
 
-	res, err := p.GetQueriesBySerieName(ctx, QueriesBySerieNameParams{SerieName: "multi_metric", TimeRange: tr, Page: 1, PageSize: 10})
+	res, err := p.GetQueriesBySerieName(ctx, QueriesBySerieNameParams{SerieName: name, TimeRange: tr, Page: 1, PageSize: 10})
 	require.NoError(t, err, "GetQueriesBySerieName")
 	assert.Equal(t, 1, res.Total, "GetQueriesBySerieName total")
 	assert.Equal(t, []string{"multi_matcher_query"},
 		keysOf(rowsOf[QueriesBySerieNameResult](t, res), func(r QueriesBySerieNameResult) string { return r.Query }))
 
-	rate, err := p.GetQueryRate(ctx, tr, "multi_metric", "")
+	rate, err := p.GetQueryRate(ctx, tr, name, "")
 	require.NoError(t, err, "GetQueryRate")
 	require.NotNil(t, rate.SuccessTotal)
 	require.NotNil(t, rate.ErrorTotal)
 	assert.Equal(t, [2]int{1, 0}, [2]int{*rate.SuccessTotal, *rate.ErrorTotal}, "success, error totals")
 
-	assert.Equal(t, []float64{20}, nonZeroTrendValues(t, p, tr, "multi_metric", ""), "one bucket holding the query's duration")
+	assert.Equal(t, []float64{20}, nonZeroTrendValues(t, p, tr, name, ""), "one bucket holding the query's duration")
 
-	perf, err := p.GetMetricQueryPerformanceStatistics(ctx, "multi_metric", tr)
+	perf, err := p.GetMetricQueryPerformanceStatistics(ctx, name, tr)
 	require.NoError(t, err, "GetMetricQueryPerformanceStatistics")
 	require.NotNil(t, perf.TotalQueries)
 	assert.Equal(t, 1, *perf.TotalQueries, "total queries")
@@ -62,7 +65,7 @@ func assertMetricReadsCountOnce(t *testing.T, b testBackend, matchers ...map[str
 // testMetricReadsCountNameFirstQueryOnce verifies a query selecting the metric
 // first, with further selector references after it, is counted once.
 func testMetricReadsCountNameFirstQueryOnce(t *testing.T, b testBackend) {
-	assertMetricReadsCountOnce(t, b, map[string]string{"__name__": "multi_metric"}, map[string]string{"job": "x"})
+	assertMetricReadsCountOnce(t, b, "multi_metric", map[string]string{"__name__": "multi_metric"}, map[string]string{"job": "x"})
 }
 
 func TestPostgreSQL_MetricReads_CountNameFirstQueryOnce(t *testing.T) {
@@ -79,7 +82,24 @@ func TestSQLite_MetricReads_CountNameFirstQueryOnce(t *testing.T) {
 // the metric after other selector references is found.
 func TestPostgreSQL_MetricReads_FindNameInAnyPosition(t *testing.T) {
 	t.Parallel()
-	assertMetricReadsCountOnce(t, postgreSQLTestBackend, map[string]string{"job": "x"}, map[string]string{"__name__": "multi_metric"})
+	assertMetricReadsCountOnce(t, postgreSQLTestBackend, "multi_metric", map[string]string{"job": "x"}, map[string]string{"__name__": "multi_metric"})
+}
+
+// testMetricReadsFindEscapedName verifies a metric name holding quotes,
+// backslashes and control characters is found by the metric-scoped reads.
+func testMetricReadsFindEscapedName(t *testing.T, b testBackend) {
+	name := "weird\"name<x>&y\\z\n\x7f"
+	assertMetricReadsCountOnce(t, b, name, map[string]string{"__name__": name})
+}
+
+func TestPostgreSQL_MetricReads_FindEscapedName(t *testing.T) {
+	t.Parallel()
+	testMetricReadsFindEscapedName(t, postgreSQLTestBackend)
+}
+
+func TestSQLite_MetricReads_FindEscapedName(t *testing.T) {
+	t.Parallel()
+	testMetricReadsFindEscapedName(t, sqliteTestBackend)
 }
 
 // testRefreshCountsEachSelectorReference verifies a metric selected twice by

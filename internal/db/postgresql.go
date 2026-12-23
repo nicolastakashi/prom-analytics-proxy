@@ -166,9 +166,11 @@ func (p *PostGreSQLProvider) WithDB(f func(db *sql.DB)) {
 	f(p.db)
 }
 
-// metricMatcherJSON builds the JSONB matcher used in labelMatchers @> predicates
+// metricMatcherJSON builds the labelMatchers @> value matching any query that
+// selects metric, for any metric name.
 func metricMatcherJSON(metric string) string {
-	return fmt.Sprintf(`[{"__name__": "%s"}]`, metric)
+	b, _ := json.Marshal([]map[string]string{{"__name__": metric}}) // a string map always marshals
+	return string(b)
 }
 
 // DDL creation moved to embedded Goose migrations.
