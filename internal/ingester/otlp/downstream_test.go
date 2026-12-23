@@ -1,8 +1,10 @@
 package otlp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -13,6 +15,8 @@ import (
 	"github.com/stretchr/testify/require"
 	metricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	mpb "go.opentelemetry.io/proto/otlp/metrics/v1"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -192,4 +196,109 @@ func TestForwarder_TimeoutEndsRetryWait(t *testing.T) {
 
 	assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
 	assert.EqualValues(t, 1, counter.calls.Load())
+}
+
+// refusingServer is an HTTP/2 server that refuses its first gRPC stream with
+// RST_STREAM REFUSED_STREAM, which tells grpc-go the server never processed the
+// request, and answers every later stream with an empty OK response.
+type refusingServer struct {
+	streams atomic.Int32
+}
+
+func (s *refusingServer) serve(conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+	if _, err := io.ReadFull(conn, make([]byte, len(http2.ClientPreface))); err != nil {
+		return
+	}
+	fr := http2.NewFramer(conn, conn)
+	if err := fr.WriteSettings(); err != nil {
+		return
+	}
+	var hbuf bytes.Buffer
+	enc := hpack.NewEncoder(&hbuf)
+	writeHeaders := func(id uint32, endStream bool, fields ...string) error {
+		hbuf.Reset()
+		for i := 0; i < len(fields); i += 2 {
+			_ = enc.WriteField(hpack.HeaderField{Name: fields[i], Value: fields[i+1]})
+		}
+		return fr.WriteHeaders(http2.HeadersFrameParam{StreamID: id, EndHeaders: true, EndStream: endStream, BlockFragment: hbuf.Bytes()})
+	}
+	reply := func(id uint32) error {
+		if err := writeHeaders(id, false, ":status", "200", "content-type", "application/grpc"); err != nil {
+			return err
+		}
+		// One uncompressed, zero-length message: an empty ExportMetricsServiceResponse.
+		if err := fr.WriteData(id, false, make([]byte, 5)); err != nil {
+			return err
+		}
+		return writeHeaders(id, true, "grpc-status", "0")
+	}
+	var refused uint32
+	for {
+		f, err := fr.ReadFrame()
+		if err != nil {
+			return
+		}
+		switch f := f.(type) {
+		case *http2.SettingsFrame:
+			if !f.IsAck() {
+				err = fr.WriteSettingsAck()
+			}
+		case *http2.PingFrame:
+			if !f.IsAck() {
+				err = fr.WritePing(true, f.Data)
+			}
+		case *http2.HeadersFrame:
+			if s.streams.Add(1) == 1 {
+				refused = f.StreamID
+				err = fr.WriteRSTStream(f.StreamID, http2.ErrCodeRefusedStream)
+			} else if f.StreamEnded() {
+				err = reply(f.StreamID)
+			}
+		case *http2.DataFrame:
+			if f.StreamEnded() && f.StreamID != refused {
+				err = reply(f.StreamID)
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// TestForwarder_TransparentRetryIsNotCounted verifies that a transparent retry,
+// which grpc-go makes on its own when the server refuses a stream unprocessed,
+// is not counted in ingester_exporter_retries_total.
+func TestForwarder_TransparentRetryIsNotCounted(t *testing.T) {
+	// Not parallel: it reads the process-wide retries counter, which the
+	// parallel retry tests change.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = lis.Close() }()
+	srv := &refusingServer{}
+	go func() {
+		for {
+			conn, err := lis.Accept()
+			if err != nil {
+				return
+			}
+			go srv.serve(conn)
+		}
+	}()
+
+	// The refused stream fails with Unavailable, which this policy does not
+	// retry: only a transparent retry can make the forward succeed.
+	exp, err := NewOTLPExporter(lis.Addr().String(), "grpc", &ExporterOptions{
+		Retry: RetryPolicy{MaxAttempts: 2, InitialBackoff: time.Millisecond, MaxBackoff: 5 * time.Millisecond, BackoffMultiplier: 1.6, RetryableStatusCodes: []string{"RESOURCE_EXHAUSTED"}},
+	})
+	require.NoError(t, err)
+	defer func() { _ = exp.Close() }()
+
+	f := &forwarder{exporter: exp, timeout: 5 * time.Second}
+	retries := metricValue(t, "ingester_exporter_retries_total", map[string]string{})
+	err = f.forward(context.Background(), &metricspb.ExportMetricsServiceRequest{})
+
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, srv.streams.Load(), "the refused stream should be retried transparently, once")
+	assert.Equal(t, retries, metricValue(t, "ingester_exporter_retries_total", map[string]string{}))
 }
