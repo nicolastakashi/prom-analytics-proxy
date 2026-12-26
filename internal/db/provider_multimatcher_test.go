@@ -78,11 +78,30 @@ func TestSQLite_MetricReads_CountNameFirstQueryOnce(t *testing.T) {
 	testMetricReadsCountNameFirstQueryOnce(t, sqliteTestBackend)
 }
 
-// TestPostgreSQL_MetricReads_FindNameInAnyPosition verifies a query selecting
-// the metric after other selector references is found.
+// testMetricReadsFindNameInAnyPosition verifies a query selecting the metric
+// after other selector references is found, and counted once when it selects
+// the metric more than once.
+func testMetricReadsFindNameInAnyPosition(t *testing.T, b testBackend) {
+	name := map[string]string{"__name__": "multi_metric"}
+	for label, matchers := range map[string][]map[string]string{
+		"second": {{"job": "x"}, name},
+		"third":  {{"job": "x"}, {"env": "y"}, name},
+		"twice":  {name, {"job": "x"}, name},
+	} {
+		t.Run(label, func(t *testing.T) {
+			assertMetricReadsCountOnce(t, b, "multi_metric", matchers...)
+		})
+	}
+}
+
 func TestPostgreSQL_MetricReads_FindNameInAnyPosition(t *testing.T) {
 	t.Parallel()
-	assertMetricReadsCountOnce(t, postgreSQLTestBackend, "multi_metric", map[string]string{"job": "x"}, map[string]string{"__name__": "multi_metric"})
+	testMetricReadsFindNameInAnyPosition(t, postgreSQLTestBackend)
+}
+
+func TestSQLite_MetricReads_FindNameInAnyPosition(t *testing.T) {
+	t.Parallel()
+	testMetricReadsFindNameInAnyPosition(t, sqliteTestBackend)
 }
 
 // testMetricReadsFindEscapedName verifies a metric name holding quotes,
@@ -285,4 +304,27 @@ func TestPostgreSQL_RefreshMetricsUsageSummary_CountsSelectorReferencesAcrossSha
 func TestSQLite_RefreshMetricsUsageSummary_CountsSelectorReferencesAcrossShapes(t *testing.T) {
 	t.Parallel()
 	testRefreshCountsSelectorReferencesAcrossShapes(t, sqliteTestBackend)
+}
+
+// TestSQLite_MetricArgs_EncodingIsSubstringOfStoredLabelMatchers verifies the
+// prefilter value for a name appears in the labelMatchers text Insert stores,
+// for names JSON encoding escapes and for a non-ASCII name.
+func TestSQLite_MetricArgs_EncodingIsSubstringOfStoredLabelMatchers(t *testing.T) {
+	t.Parallel()
+	p := sqliteTestBackend.newProvider(t)
+	now := time.Now().UTC()
+
+	names := []string{`quote"name`, `back\slash`, "less<than", "greater>than", "amp&ersand", "m\u00e9trique_\u65e5\u672c", "plain_name"}
+	for i, name := range names {
+		q := instantQuery(now, name)
+		q.QueryParam = name
+		mustInsertQueries(t, p, []Query{q})
+
+		var stored string
+		require.NoError(t, rawDB(p).QueryRowContext(context.Background(),
+			`SELECT labelMatchers FROM queries WHERE queryParam = ?`, name).Scan(&stored), "name %d", i)
+		encoded, ok := sqliteMetricArgs(name)[0].(string)
+		require.True(t, ok)
+		assert.Contains(t, stored, encoded, "stored labelMatchers holds the encoded name")
+	}
 }

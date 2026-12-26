@@ -274,7 +274,7 @@ func (p *SQLiteProvider) GetQueriesBySerieName(ctx context.Context, params Queri
 		FROM
 			queries
 		WHERE
-			json_extract(labelMatchers, '$[0].__name__') = ?
+			` + sqliteQueryHasMetricSQL + `
 			AND ts BETWEEN ? AND ?
 			AND CASE
 				WHEN ? != '' THEN
@@ -285,7 +285,7 @@ func (p *SQLiteProvider) GetQueriesBySerieName(ctx context.Context, params Queri
 		GROUP BY
 			queryParam
 	`
-	filterArgs := []interface{}{params.SerieName, startTime, endTime, params.Filter, params.Filter}
+	filterArgs := append(sqliteMetricArgs(params.SerieName), startTime, endTime, params.Filter, params.Filter)
 
 	var totalCount int
 	countQuery := `SELECT COUNT(*) FROM (SELECT 1 ` + filter + `) grouped`
@@ -1215,12 +1215,7 @@ func (p *SQLiteProvider) GetQueryRate(ctx context.Context, tr TimeRange, metricN
 			) AS error_rate_percent
 		FROM queries
 		WHERE ts BETWEEN ? AND ?
-		AND CASE
-			WHEN ? != '' THEN
-				json_extract(labelMatchers, '$[0].__name__') = ?
-			ELSE
-				1=1
-			END
+		AND ` + sqliteOptionalQueryHasMetricSQL + `
 		AND CASE
 			WHEN ? != '' THEN
 				fingerprint = ?
@@ -1230,7 +1225,8 @@ func (p *SQLiteProvider) GetQueryRate(ctx context.Context, tr TimeRange, metricN
 	`
 
 	from, to := sqliteTimeBounds(tr)
-	rows, err := p.db.QueryContext(ctx, query, from, to, metricName, metricName, fingerprint, fingerprint)
+	args := append([]any{from, to, metricName}, sqliteMetricArgs(metricName)...)
+	rows, err := p.db.QueryContext(ctx, query, append(args, fingerprint, fingerprint)...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query query rate: %w", err)
 	}
@@ -1250,6 +1246,28 @@ func withSQLiteTimeBuckets(tr TimeRange, query string, args ...any) (string, []a
 	interval := GetInterval(tr.From(), tr.To(), "sqlite")
 	from, to := tr.Format(SQLiteTimeFormat)
 	return sqliteTimeBuckets + query, append([]any{from, from, interval, from, to, interval, to}, args...)
+}
+
+// sqliteQueryHasMetricSQL holds when any matcher of the row's labelMatchers
+// selects the metric name, yielding each row at most once. Its binds are
+// sqliteMetricArgs. The EXISTS alone decides; the instr prefilter matches a
+// superset of its rows and only skips the json_each expansion for the rest.
+const sqliteQueryHasMetricSQL = `(instr(labelMatchers, ?) > 0 AND EXISTS (
+	SELECT 1 FROM json_each(labelMatchers)
+	WHERE json_extract(value, '$.__name__') = ?
+))`
+
+// sqliteOptionalQueryHasMetricSQL is sqliteQueryHasMetricSQL, or true for an
+// empty name. Its binds are the name, then sqliteMetricArgs.
+const sqliteOptionalQueryHasMetricSQL = `(? = '' OR ` + sqliteQueryHasMetricSQL + `)`
+
+// sqliteMetricArgs returns the binds of sqliteQueryHasMetricSQL for name: its
+// JSON encoding, then name. Insert stores labelMatchers with json.Marshal, so
+// the encoding is a substring of every stored row selecting name; both sides
+// must stay on json.Marshal.
+func sqliteMetricArgs(name string) []any {
+	encoded, _ := json.Marshal(name) // a string always marshals
+	return []any{string(encoded), name}
 }
 
 const sqliteTimeBuckets = `
@@ -1335,12 +1353,7 @@ func (p *SQLiteProvider) GetQueryLatencyTrends(ctx context.Context, tr TimeRange
 			SELECT ts, duration
 			FROM queries
 			WHERE ts >= ? AND ts < ?
-			AND CASE
-				WHEN ? != '' THEN
-					json_extract(labelMatchers, '$[0].__name__') = ?
-				ELSE
-					1=1
-				END
+			AND `+sqliteOptionalQueryHasMetricSQL+`
 			AND CASE
 				WHEN ? != '' THEN
 					fingerprint = ?
@@ -1358,7 +1371,7 @@ func (p *SQLiteProvider) GetQueryLatencyTrends(ctx context.Context, tr TimeRange
 	FROM bucketed
 	GROUP BY bucket_start
 	ORDER BY bucket_start;
-	`, from, to, metricName, metricName, fingerprint, fingerprint)
+	`, append(append([]any{from, to, metricName}, sqliteMetricArgs(metricName)...), fingerprint, fingerprint)...)
 
 	rows, err := ExecuteQuery(ctx, p.db, query, args...)
 	if err != nil {
@@ -1716,12 +1729,12 @@ func (p *SQLiteProvider) GetMetricQueryPerformanceStatistics(ctx context.Context
 			MAX(peakSamples) as peak_samples,
 			ROUND(AVG(duration), 2) as average_duration
 		FROM queries
-		WHERE json_extract(labelMatchers, '$[0].__name__') = ?
+		WHERE ` + sqliteQueryHasMetricSQL + `
 		AND ts BETWEEN ? AND ?;
 	`
 
 	from, to := sqliteTimeBounds(tr)
-	rows, err := p.db.QueryContext(ctx, query, metricName, from, to)
+	rows, err := p.db.QueryContext(ctx, query, append(sqliteMetricArgs(metricName), from, to)...)
 	if err != nil {
 		return MetricQueryPerformanceStatistics{}, fmt.Errorf("failed to query metric query performance statistics: %w", err)
 	}
