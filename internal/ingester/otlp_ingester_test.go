@@ -458,36 +458,32 @@ func TestExport_DownstreamTimeout(t *testing.T) {
 	}
 }
 
-// TestExport_RetriesUnavailableUnderDownstreamTimeout verifies a forward
-// failing with Unavailable is retried once, 250ms later, under its own
-// downstream timeout.
-func TestExport_RetriesUnavailableUnderDownstreamTimeout(t *testing.T) {
+// TestExport_ForwardTimeoutReturnsError verifies that when the downstream does
+// not answer within the forward timeout, retries included, Export returns
+// DeadlineExceeded to the sender once the timeout expires.
+func TestExport_ForwardTimeoutReturnsError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		mp := &mockUsageProvider{}
 		mp.On("GetSeriesMetadataByNames", mock.Anything, mock.Anything, "").Return(nil, nil)
 		cfg := &config.Config{Ingester: config.IngesterConfig{OTLP: config.OtlpIngesterConfig{
-			DownstreamTimeout: 2 * time.Second,
+			DownstreamTimeout: 100 * time.Millisecond,
 		}}}
 		ing, err := NewOtlpIngester(cfg, mp)
 		require.NoError(t, err)
-		exp := &deadlineExporter{errs: []error{status.Error(codes.Unavailable, "downstream unavailable")}}
-		ing.SetExporter(exp)
+		ing.SetExporter(&unresponsiveExporter{})
 
-		retries := metricValue(t, "ingester_exporter_retries_total", map[string]string{})
 		start := time.Now()
 		_, err = ing.Export(context.Background(), buildExportRequest(buildGaugeMetric("some_metric", 1)))
-		require.NoError(t, err)
-		assert.Equal(t, retries+1, metricValue(t, "ingester_exporter_retries_total", map[string]string{}))
-		require.Len(t, exp.deadlines, 2)
-		assert.Equal(t, 2*time.Second, exp.deadlines[0].Sub(start))
-		assert.Equal(t, 250*time.Millisecond+2*time.Second, exp.deadlines[1].Sub(start))
+
+		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+		assert.Equal(t, 100*time.Millisecond, time.Since(start))
 	})
 }
 
 // TestExport_ForwardOutcome verifies each request is counted under the gRPC
 // code it is answered with: OK when there is no downstream or the forward
-// succeeds, including after one retry following Unavailable, and the error's
-// code, returned to the sender unretried, when the forward fails otherwise.
+// succeeds, and the error's code, returned to the sender unretried, when the
+// forward fails.
 func TestExport_ForwardOutcome(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -497,7 +493,7 @@ func TestExport_ForwardOutcome(t *testing.T) {
 	}{
 		{name: "no downstream", wantCode: codes.OK},
 		{name: "forwarded", exporter: &deadlineExporter{}, wantCode: codes.OK, wantCalls: 1},
-		{name: "retried after Unavailable", exporter: &deadlineExporter{errs: []error{status.Error(codes.Unavailable, "unavailable")}}, wantCode: codes.OK, wantCalls: 2},
+		{name: "unavailable", exporter: &deadlineExporter{errs: []error{status.Error(codes.Unavailable, "unavailable")}}, wantCode: codes.Unavailable, wantCalls: 1},
 		{name: "rejected", exporter: &deadlineExporter{errs: []error{status.Error(codes.InvalidArgument, "rejected")}}, wantCode: codes.InvalidArgument, wantCalls: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -531,30 +527,6 @@ func TestExport_ForwardOutcome(t *testing.T) {
 			})
 		})
 	}
-}
-
-// TestExport_ForwardTimeoutEndsRetryWait verifies that when the forward
-// timeout expires while waiting to retry after Unavailable, the forward is
-// not retried and Export returns the timeout.
-func TestExport_ForwardTimeoutEndsRetryWait(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		mp := &mockUsageProvider{}
-		mp.On("GetSeriesMetadataByNames", mock.Anything, mock.Anything, "").Return(nil, nil)
-		cfg := &config.Config{Ingester: config.IngesterConfig{OTLP: config.OtlpIngesterConfig{
-			DownstreamTimeout: 100 * time.Millisecond,
-		}}}
-		ing, err := NewOtlpIngester(cfg, mp)
-		require.NoError(t, err)
-		exp := &deadlineExporter{errs: []error{status.Error(codes.Unavailable, "unavailable")}}
-		ing.SetExporter(exp)
-		retries := metricValue(t, "ingester_exporter_retries_total", map[string]string{})
-
-		_, err = ing.Export(context.Background(), buildExportRequest(buildGaugeMetric("some_metric", 1)))
-
-		assert.ErrorIs(t, err, context.DeadlineExceeded)
-		assert.Len(t, exp.deadlines, 1)
-		assert.Equal(t, retries, metricValue(t, "ingester_exporter_retries_total", map[string]string{}))
-	})
 }
 
 // TestExport_SetExporterNil_DisablesForwarding verifies setting a nil
@@ -622,6 +594,16 @@ func (d *deadlineExporter) Export(ctx context.Context, _ *colmetricspb.ExportMet
 	return err
 }
 func (d *deadlineExporter) Close() error { return nil }
+
+// unresponsiveExporter never answers: like a gRPC client, it returns the
+// status of the context's error once the context is done.
+type unresponsiveExporter struct{}
+
+func (unresponsiveExporter) Export(ctx context.Context, _ *colmetricspb.ExportMetricsServiceRequest) error {
+	<-ctx.Done()
+	return status.FromContextError(ctx.Err()).Err()
+}
+func (unresponsiveExporter) Close() error { return nil }
 
 func runPostgres(t *testing.T) (db.Provider, func()) {
 	t.Helper()
