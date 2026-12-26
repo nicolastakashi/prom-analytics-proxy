@@ -96,14 +96,55 @@ func buildJobSets(cfg *config.Config) (map[string]struct{}, map[string]struct{})
 	return toSet(cfg.Ingester.AllowedJobs), toSet(cfg.Ingester.DeniedJobs)
 }
 
-func (i *OtlpIngester) Run(ctx context.Context) error {
+// Run serves OTLP until ctx is done or the server fails. Every return goes
+// through one shutdown path: stop the gRPC server, stop the catalog flusher and
+// wait for it to finish, flush the catalog, then close the downstream exporter,
+// the usage cache and the catalog's seen cache.
+func (i *OtlpIngester) Run(ctx context.Context) (err error) {
+	timeout := i.config.Ingester.GracefulShutdownTimeout
+	if timeout <= 0 {
+		timeout = defaultGracefulShutdownTimeout
+	}
+
+	flushCtx, stopFlusher := context.WithCancel(ctx)
+	var (
+		grpcServer  *grpc.Server
+		flusherDone chan struct{}
+		timedOut    bool
+	)
+	defer func() {
+		if grpcServer != nil {
+			shutdownDone := make(chan struct{})
+			go func() {
+				grpcServer.GracefulStop()
+				close(shutdownDone)
+			}()
+			select {
+			case <-shutdownDone:
+			case <-time.After(timeout):
+				grpcServer.Stop()
+				timedOut = true
+			}
+		}
+		stopFlusher()
+		if flusherDone != nil {
+			<-flusherDone
+		}
+
+		i.catalog.flushOnShutdown(timeout)
+
+		i.forwarder.close()
+		i.usage.close()
+		i.catalog.close()
+		if timedOut && err == nil {
+			err = ctx.Err()
+		}
+	}()
+
 	lis, err := net.Listen("tcp", i.config.Ingester.OTLP.ListenAddress)
 	if err != nil {
 		return err
 	}
-
-	serverOpts := grpcServerOptions(i.config)
-	grpcServer := grpc.NewServer(serverOpts...)
 
 	exp, err := initDownstreamExporter(i.config)
 	if err != nil {
@@ -117,6 +158,7 @@ func (i *OtlpIngester) Run(ctx context.Context) error {
 		slog.InfoContext(ctx, "ingester.downstream.disabled")
 	}
 
+	grpcServer = grpc.NewServer(grpcServerOptions(i.config)...)
 	metricspb.RegisterMetricsServiceServer(grpcServer, i)
 	healthpb.RegisterHealthServer(grpcServer, i.healthSrv)
 	reflection.Register(grpcServer)
@@ -133,7 +175,11 @@ func (i *OtlpIngester) Run(ctx context.Context) error {
 
 	i.healthSrv.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 
-	go i.catalog.run(ctx)
+	flusherDone = make(chan struct{})
+	go func() {
+		defer close(flusherDone)
+		i.catalog.run(flushCtx)
+	}()
 
 	select {
 	case <-ctx.Done():
@@ -142,35 +188,10 @@ func (i *OtlpIngester) Run(ctx context.Context) error {
 			time.Sleep(d)
 		}
 		_ = lis.Close()
-		shutdownDone := make(chan struct{})
-		go func() {
-			grpcServer.GracefulStop()
-			close(shutdownDone)
-		}()
-		timeout := i.config.Ingester.GracefulShutdownTimeout
-		if timeout <= 0 {
-			timeout = defaultGracefulShutdownTimeout
-		}
-		timedOut := false
-		select {
-		case <-shutdownDone:
-		case <-time.After(timeout):
-			grpcServer.Stop()
-			timedOut = true
-		}
-
-		i.catalog.flushOnShutdown(timeout)
-
-		i.forwarder.close()
-		i.usage.close()
-		i.catalog.close()
-		if timedOut {
-			return ctx.Err()
-		}
 		return nil
-	case err := <-serveErrCh:
-		if err != nil && !errors.Is(err, net.ErrClosed) {
-			return err
+	case serveErr := <-serveErrCh:
+		if serveErr != nil && !errors.Is(serveErr, net.ErrClosed) {
+			return serveErr
 		}
 		return nil
 	}
