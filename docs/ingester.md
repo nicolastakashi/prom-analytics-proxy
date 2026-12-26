@@ -129,7 +129,7 @@ Usage summary aggregation (alert counts, recording rule counts, dashboard counts
 
 The ingester does not wait for the database to start. Until it connects, it serves `Export`, drops only the metrics the cache confirms unused and forwards the rest, and keeps the catalog entries it sees buffered for the next flush. It retries a connection failure with exponential backoff, from 1s up to 15s with jitter, and starts filtering once connected. Any other database error at startup, such as an unknown `-database-provider` or a failed migration, stops the ingester. Readiness (`/readyz`) does not depend on the database.
 
-Once connected, the ingester stops calling the database after 3 consecutive lookups or catalog flushes fail with a connection error or a timeout. While it is stopped, only the cache filters metrics and catalog entries stay buffered, as before connecting. After a delay on the same backoff, one trial call goes to the database, and filtering resumes once the database answers it, even with an error other than a connection error or a timeout.
+Once connected, the ingester stops calling the database after 3 consecutive lookups or catalog flushes fail with a connection error or a timeout. While it is stopped, only the cache filters metrics (none is dropped if the cache has stopped being called too) and catalog entries stay buffered, as before connecting. After a delay on the same backoff, one trial call goes to the database, and filtering resumes once the database answers it, even with an error other than a connection error or a timeout.
 
 Or via config file:
 
@@ -167,7 +167,7 @@ The ingester exposes Prometheus metrics on `-ingester-metrics-listen-address` (d
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `ingester_database_up` | Gauge | | `1` while the ingester is connected to the database and calls it, `0` before it connects and while it has stopped calling it after repeated connection failures or timeouts. While `0`, only the cache filters metrics. |
+| `ingester_database_up` | Gauge | | `1` while the ingester is connected to the database and calls it, `0` before it connects and while it has stopped calling it after repeated connection failures or timeouts. While `0`, only the cache filters metrics; if the cache has stopped being called too, no metric is dropped. |
 | `ingester_database_connect_attempts_total` | Counter | `result` | Attempts to connect to the database, by `result`: `success`, `failure`. |
 
 ### Filtering
@@ -180,10 +180,13 @@ The ingester exposes Prometheus metrics on `-ingester-metrics-listen-address` (d
 
 Each request resolves the usage state of its metric names from the Redis cache first (when `-ingester-cache-enabled` is set), then from the database for the names the cache does not answer, in chunks of `-otlp-lookup-chunk-size`.
 
-The whole lookup of a request runs under one time limit, `-otlp-lookup-timeout` (default 2.5s), shortened so that at least 1s of the incoming request's deadline is left for forwarding downstream. Each cache call is capped at a tenth of the time the lookup has left; the cap is at least 5ms. Once a database lookup fails, for any reason, the rest of the request's chunks do not call the database: their cache misses are forwarded as used. Once the time limit has expired, they do not read the cache either.
+The whole lookup of a request runs under one time limit, `-otlp-lookup-timeout` (default 2.5s), shortened so that at least 1s of the incoming request's deadline is left for forwarding downstream. Each cache call, read or write-back, is capped at `-ingester-cache-operation-timeout` (default 200ms) and at a tenth of the time the lookup has left, where that tenth is at least 5ms; with less than 5ms left the cache is skipped. Once a database lookup fails, for any reason, the rest of the request's chunks do not call the database: their cache misses are forwarded as used. Once the time limit has expired, they do not read the cache either.
+
+The ingester also stops calling the cache after 3 consecutive cache calls, reads or write-backs, fail or time out; a call abandoned because the request was canceled counts for nothing. While it is stopped, the names go straight to the database, so filtering continues through it unless the ingester has stopped calling the database too. After a delay on the same backoff as the database, from 1s up to 15s with jitter, one trial call goes to the cache, and it is called again once it answers.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
+| `ingester_cache_up` | Gauge | | `1` while the ingester calls the cache, `0` while it has stopped calling it after repeated failures or timeouts. Absent when there is no cache, including when it could not be created at startup. While `0`, names go to the database. |
 | `ingester_metric_cache_hits_total` | Counter | `state` | Names answered by the cache, by cached state (`used`, `unused`). With `-ingester-cache-used-only`, cached `unused` entries are counted as misses. |
 | `ingester_metric_cache_misses_total` | Counter | | Names the cache did not resolve to a state, which go on to the database: names with no entry or an unrecognised value, and, with `-ingester-cache-used-only`, cached `unused` entries. Names a failed read did not answer also go to the database, but are not counted here. |
 | `ingester_metric_cache_errors_total` | Counter | `operation`, `reason` | Failed cache calls, once per call, by `operation` (`get`, `set`) and `reason`: `timeout` when the call ran out of time, `error` otherwise. Calls made for a canceled request are not counted. |

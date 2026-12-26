@@ -13,15 +13,6 @@ import (
 	"github.com/nicolastakashi/prom-analytics-proxy/internal/db"
 )
 
-const (
-	databaseRetryInitial = time.Second
-	databaseRetryMax     = 15 * time.Second
-
-	// circuitFailureThreshold is the number of consecutive failed calls that
-	// opens the circuit.
-	circuitFailureThreshold = 3
-)
-
 // errDatabaseUnavailable is returned by a DatabaseGate's store calls until it
 // has connected, and while its circuit is open. No database call is made.
 var errDatabaseUnavailable = errors.New("database unavailable")
@@ -42,7 +33,7 @@ type DatabaseGate struct {
 // once Run starts.
 func NewDatabaseGate(connect func(context.Context) (db.Provider, error)) *DatabaseGate {
 	databaseUp.Set(0)
-	bo := &retryBackoff{initial: databaseRetryInitial, max: databaseRetryMax, randInt64N: rand.Int64N}
+	bo := &retryBackoff{initial: retryInitial, max: retryMax, randInt64N: rand.Int64N}
 	return &DatabaseGate{
 		connect: connect,
 		backoff: bo,

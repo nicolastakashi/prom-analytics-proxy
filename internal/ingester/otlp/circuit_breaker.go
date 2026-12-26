@@ -6,6 +6,10 @@ import (
 	"time"
 )
 
+// circuitFailureThreshold is the number of consecutive failed calls that
+// opens a circuit.
+const circuitFailureThreshold = 3
+
 // callOutcome is what a finished call says about its dependency.
 type callOutcome int
 

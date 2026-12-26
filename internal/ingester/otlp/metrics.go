@@ -171,8 +171,17 @@ var (
 	databaseUp = promauto.NewGauge(
 		prometheus.GaugeOpts{
 			Name: "ingester_database_up",
-			Help: "1 while the ingester is connected to the database and its circuit is closed, 0 otherwise; while 0, only the cache filters metrics",
+			Help: "1 while the ingester is connected to the database and its circuit is closed, 0 otherwise; while 0, only the cache filters metrics, unless the cache circuit is open too",
 		},
+	)
+
+	// ingesterCacheUp has a series only while a cache is set.
+	ingesterCacheUp = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "ingester_cache_up",
+			Help: "1 while the ingester calls the cache, 0 while the cache circuit is open; absent without a cache",
+		},
+		[]string{},
 	)
 
 	databaseConnectAttemptsTotal = promauto.NewCounterVec(

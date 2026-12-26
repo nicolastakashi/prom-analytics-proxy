@@ -143,20 +143,32 @@ func hasBaseIn(bases map[string]struct{}, name string, suffixes ...string) bool 
 
 // lookupCache returns the names of batch the cache confirms unused, and the
 // names it does not resolve, which go to the database: misses, and names a
-// failed read did not answer. Once ctx's deadline has expired, the cache is
-// not read and every name goes to the database.
+// failed read did not answer. While the cache circuit is open, once ctx is
+// done or when it has less than minCacheTimeout left, the cache is not read
+// and every name goes to the database.
 func (l *usageLookup) lookupCache(ctx context.Context, batch []string) (unused, toDB []string) {
-	if l.f.cache == nil || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	if l.f.cache == nil {
 		return nil, batch
 	}
 
-	cacheTimeout := l.f.cacheTimeout(ctx)
+	cacheTimeout, ok := l.f.cacheTimeout(ctx)
+	if !ok {
+		return nil, batch
+	}
 	cacheCtx, cancel := context.WithTimeout(ctx, cacheTimeout)
 	defer cancel()
 
-	cacheLookupStart := time.Now()
-	cacheStates, err := l.f.cache.GetStates(cacheCtx, batch)
-	ingesterMetricCacheLookupSeconds.Observe(time.Since(cacheLookupStart).Seconds())
+	var cacheStates map[string]MetricUsageState
+	err := l.f.breaker.Do(cacheCtx, func(ctx context.Context) error {
+		start := time.Now()
+		defer func() { ingesterMetricCacheLookupSeconds.Observe(time.Since(start).Seconds()) }()
+		var err error
+		cacheStates, err = l.f.cache.GetStates(ctx, batch)
+		return l.f.markShortTimeout(ctx, cacheTimeout, err)
+	})
+	if errors.Is(err, errCacheUnavailable) {
+		return nil, batch
+	}
 	if err != nil {
 		recordCacheFailure(cacheCtx, cacheGet, err, cacheTimeout)
 	}
