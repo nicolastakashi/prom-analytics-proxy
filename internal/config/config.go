@@ -283,9 +283,10 @@ type OtlpIngesterConfig struct {
 	// DownstreamGRPCMaxSendMsgSizeBytes controls the maximum send size used
 	// by the downstream OTLP client when forwarding data.
 	DownstreamGRPCMaxSendMsgSizeBytes int `yaml:"downstream_grpc_max_send_msg_size_bytes,omitempty"`
-	// DownstreamTimeout bounds each forward to the downstream endpoint,
-	// shortened when the incoming request's deadline leaves less time. 0 or
-	// negative uses 5s.
+	// DownstreamTimeout bounds each forward to the downstream endpoint, every
+	// attempt of the retry policy and every backoff wait included, shortened
+	// when the incoming request's deadline leaves less time. 0 or negative
+	// uses 5s.
 	DownstreamTimeout time.Duration `yaml:"downstream_timeout,omitempty"`
 	// LookupTimeout bounds the usage lookup of each request in the cache and
 	// database, shortened to leave 1s of the incoming request's deadline for

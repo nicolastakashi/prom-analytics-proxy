@@ -199,10 +199,12 @@ The ingester also stops calling the cache after 3 consecutive cache calls, reads
 
 ### Downstream forwarding
 
+Each forward to `-otlp-downstream-address` runs under one time limit, `-otlp-downstream-timeout` (default 5s), shortened when the incoming request's deadline leaves less time. The limit covers every attempt of the gRPC retry policy (`-otlp-downstream-retry-*`) and every backoff wait between them, so a slow attempt leaves fewer than `-otlp-downstream-retry-max-attempts` attempts. When the limit expires, `Export` returns `DeadlineExceeded` to the sender.
+
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `ingester_rpc_client_duration_seconds` | Histogram | `rpc.system`, `rpc.service`, `rpc.method`, `network.transport`, `code` | Duration of each `Export` call to `-otlp-downstream-address`, including retries made by the gRPC retry policy (`-otlp-downstream-retry-*`). `code` is the gRPC status of the call. |
-| `ingester_exporter_retries_total` | Counter | | Second `Export` attempts the ingester makes after a call fails with `Unavailable`. Retries made by the gRPC retry policy are not counted. |
+| `ingester_exporter_retries_total` | Counter | | Attempts the gRPC retry policy (`-otlp-downstream-retry-*`) makes after the first attempt of an `Export` call to `-otlp-downstream-address`. Transparent retries, which grpc-go makes on its own for a request that never reached the server, are not counted, except one made when the stream to the downstream could not be created, which grpc-go reports like a policy retry. |
 
 ### Catalog sync
 

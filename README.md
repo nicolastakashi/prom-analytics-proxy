@@ -454,11 +454,11 @@ Flags (metrics ingester):
   -otlp-downstream-retry-initial-backoff duration
     	Downstream OTLP retry initial backoff (duration) (env PROM_ANALYTICS_PROXY_OTLP_DOWNSTREAM_RETRY_INITIAL_BACKOFF) (default 250ms)
   -otlp-downstream-retry-max-attempts int
-    	Downstream OTLP retry max attempts (env PROM_ANALYTICS_PROXY_OTLP_DOWNSTREAM_RETRY_MAX_ATTEMPTS) (default 2)
+    	Downstream OTLP retry max attempts, the first included: 2 to 5, higher values are capped at 5; fewer are made when -otlp-downstream-timeout expires first (env PROM_ANALYTICS_PROXY_OTLP_DOWNSTREAM_RETRY_MAX_ATTEMPTS) (default 2)
   -otlp-downstream-retry-max-backoff duration
     	Downstream OTLP retry max backoff (duration) (env PROM_ANALYTICS_PROXY_OTLP_DOWNSTREAM_RETRY_MAX_BACKOFF) (default 1s)
   -otlp-downstream-timeout duration
-    	Timeout for each forward to the downstream OTLP endpoint, shortened when the incoming request's deadline leaves less time. 0 or negative uses the default. (env PROM_ANALYTICS_PROXY_OTLP_DOWNSTREAM_TIMEOUT) (default 5s)
+    	Timeout for each forward to the downstream OTLP endpoint, covering every retry attempt and backoff wait, shortened when the incoming request's deadline leaves less time. 0 or negative uses the default. (env PROM_ANALYTICS_PROXY_OTLP_DOWNSTREAM_TIMEOUT) (default 5s)
   -otlp-listen-address string
     	The address the metrics ingester should listen on. (env PROM_ANALYTICS_PROXY_OTLP_LISTEN_ADDRESS) (default ":4317")
   -otlp-lookup-chunk-size int
