@@ -90,6 +90,15 @@ func rangeQuery(ts time.Time, metric string, window time.Duration) Query {
 	return q
 }
 
+// multiMatcherQuery is a successful 1ms instant query at ts whose
+// LabelMatchers are its selector references, in order, for queries selecting
+// several series.
+func multiMatcherQuery(ts time.Time, matchers ...map[string]string) Query {
+	q := instantQuery(ts, "")
+	q.QueryParam, q.LabelMatchers = "multi_matcher_query", matchers
+	return q
+}
+
 // rowsOf returns res's rows, failing t when res lists rows of another type.
 func rowsOf[T any](t testing.TB, res PagedResult) []T {
 	t.Helper()
