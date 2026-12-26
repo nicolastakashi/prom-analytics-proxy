@@ -649,3 +649,145 @@ func TestSQLite_GetSeriesMetadata_Ordering(t *testing.T) {
 	t.Parallel()
 	testGetSeriesMetadataOrdering(t, sqliteTestBackend)
 }
+
+// summaryLastQueriedAt reads name's last_queried_at through the series
+// metadata listing.
+func summaryLastQueriedAt(t *testing.T, p Provider, name string) time.Time {
+	t.Helper()
+	res, err := p.GetSeriesMetadata(context.Background(), SeriesMetadataParams{
+		Page: 1, PageSize: 10, SortBy: "name", SortOrder: "asc", Filter: name, Type: "all",
+	})
+	require.NoError(t, err, "GetSeriesMetadata")
+	data := rowsOf[models.MetricMetadata](t, res)
+	require.Len(t, data, 1)
+	got, err := time.Parse(time.RFC3339, data[0].LastQueriedAt)
+	require.NoError(t, err, "LastQueriedAt %q", data[0].LastQueriedAt)
+	return got
+}
+
+// testRefreshLastQueriedIsLatest verifies a metric's last_queried_at is the
+// timestamp of its most recent query in the window.
+func testRefreshLastQueriedIsLatest(t *testing.T, b testBackend) {
+	p := b.newProvider(t)
+
+	mustUpsertCatalog(t, p, []MetricCatalogItem{{Name: "latest_metric", Type: "gauge", Help: "h"}})
+	now := time.Now().UTC().Truncate(time.Second)
+	later := now.Add(-time.Minute)
+	mustInsertQueries(t, p, []Query{
+		instantQuery(later.Add(-10*time.Minute), "latest_metric"),
+		instantQuery(later, "latest_metric"),
+		instantQuery(later.Add(-5*time.Minute), "latest_metric"),
+	})
+
+	require.NoError(t, p.RefreshMetricsUsageSummary(context.Background(), mustTimeRange(t, now.Add(-time.Hour), now)))
+
+	assert.True(t, later.Equal(summaryLastQueriedAt(t, p, "latest_metric")), "last_queried_at want %s", later)
+}
+
+func TestPostgreSQL_RefreshMetricsUsageSummary_LastQueriedIsLatest(t *testing.T) {
+	t.Parallel()
+	testRefreshLastQueriedIsLatest(t, postgreSQLTestBackend)
+}
+
+func TestSQLite_RefreshMetricsUsageSummary_LastQueriedIsLatest(t *testing.T) {
+	t.Parallel()
+	testRefreshLastQueriedIsLatest(t, sqliteTestBackend)
+}
+
+// testRefreshToleratesUnparsableMatchers verifies a window holding queries
+// stored with null or empty matchers refreshes without error and still
+// credits the other queries.
+func testRefreshToleratesUnparsableMatchers(t *testing.T, b testBackend) {
+	p := b.newProvider(t)
+
+	mustUpsertCatalog(t, p, []MetricCatalogItem{{Name: "a", Type: "gauge", Help: "h"}})
+	now := time.Now().UTC()
+	unparsable := instantQuery(now.Add(-3*time.Minute), "a")
+	unparsable.LabelMatchers = nil
+	empty := instantQuery(now.Add(-2*time.Minute), "a")
+	empty.LabelMatchers = LabelMatchers{}
+	mustInsertQueries(t, p, []Query{unparsable, empty, instantQuery(now.Add(-time.Minute), "a")})
+
+	require.NoError(t, p.RefreshMetricsUsageSummary(context.Background(), mustTimeRange(t, now.Add(-time.Hour), now)))
+
+	assert.Equal(t, summaryRow{Query: 1}, mustSummaryRow(t, b, p, "a"))
+}
+
+func TestPostgreSQL_RefreshMetricsUsageSummary_ToleratesUnparsableMatchers(t *testing.T) {
+	t.Parallel()
+	testRefreshToleratesUnparsableMatchers(t, postgreSQLTestBackend)
+}
+
+func TestSQLite_RefreshMetricsUsageSummary_ToleratesUnparsableMatchers(t *testing.T) {
+	t.Parallel()
+	testRefreshToleratesUnparsableMatchers(t, sqliteTestBackend)
+}
+
+// testRefreshIgnoresQueryWithoutName verifies a query with no __name__
+// matcher is credited to no catalog metric, even one named like a matcher
+// value.
+func testRefreshIgnoresQueryWithoutName(t *testing.T, b testBackend) {
+	p := b.newProvider(t)
+
+	mustUpsertCatalog(t, p, []MetricCatalogItem{{Name: "x", Type: "gauge", Help: "h"}})
+	now := time.Now().UTC()
+	mustInsertQueries(t, p, []Query{multiMatcherQuery(now.Add(-time.Minute), map[string]string{"job": "x"})})
+
+	require.NoError(t, p.RefreshMetricsUsageSummary(context.Background(), mustTimeRange(t, now.Add(-time.Hour), now)))
+
+	assert.Equal(t, summaryRow{Unused: true}, mustSummaryRow(t, b, p, "x"))
+}
+
+func TestPostgreSQL_RefreshMetricsUsageSummary_IgnoresQueryWithoutName(t *testing.T) {
+	t.Parallel()
+	testRefreshIgnoresQueryWithoutName(t, postgreSQLTestBackend)
+}
+
+func TestSQLite_RefreshMetricsUsageSummary_IgnoresQueryWithoutName(t *testing.T) {
+	t.Parallel()
+	testRefreshIgnoresQueryWithoutName(t, sqliteTestBackend)
+}
+
+// testRefreshWindowEdgesInclusive verifies a refresh counts queries at
+// exactly the range's From and To, and not one second outside either.
+func testRefreshWindowEdgesInclusive(t *testing.T, b testBackend) {
+	p := b.newProvider(t)
+
+	from := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+	to := from.Add(2 * time.Hour)
+	edges := map[string]time.Time{
+		"at_from":     from,
+		"at_to":       to,
+		"before_from": from.Add(-time.Second),
+		"after_to":    to.Add(time.Second),
+	}
+	var items []MetricCatalogItem
+	var qs []Query
+	for name, ts := range edges {
+		items = append(items, MetricCatalogItem{Name: name, Type: "gauge", Help: "h"})
+		qs = append(qs, instantQuery(ts, name))
+	}
+	mustUpsertCatalog(t, p, items)
+	mustInsertQueries(t, p, qs)
+
+	require.NoError(t, p.RefreshMetricsUsageSummary(context.Background(), mustTimeRange(t, from, to)))
+
+	for name, want := range map[string]summaryRow{
+		"at_from":     {Query: 1},
+		"at_to":       {Query: 1},
+		"before_from": {Unused: true},
+		"after_to":    {Unused: true},
+	} {
+		assert.Equal(t, want, mustSummaryRow(t, b, p, name), name)
+	}
+}
+
+func TestPostgreSQL_RefreshMetricsUsageSummary_WindowEdgesInclusive(t *testing.T) {
+	t.Parallel()
+	testRefreshWindowEdgesInclusive(t, postgreSQLTestBackend)
+}
+
+func TestSQLite_RefreshMetricsUsageSummary_WindowEdgesInclusive(t *testing.T) {
+	t.Parallel()
+	testRefreshWindowEdgesInclusive(t, sqliteTestBackend)
+}
