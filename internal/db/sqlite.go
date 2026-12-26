@@ -1059,11 +1059,14 @@ const refreshMetricsUsageSummaryQuerySQLite = `
         GROUP BY serie
     ) da USING(name)
     LEFT JOIN (
-        SELECT json_extract(labelMatchers, '$[0].__name__') AS name,
+        -- query_count counts selector references: a query credits every
+        -- metric it selects, once per selector.
+        SELECT json_extract(m.value, '$.__name__') AS name,
                COUNT(*) AS query_count,
-               MAX(ts) AS last_queried_at
-        FROM queries
-        WHERE ts BETWEEN ? AND ?
+               MAX(q.ts) AS last_queried_at
+        FROM queries q, json_each(q.labelMatchers) AS m
+        WHERE q.ts BETWEEN ? AND ?
+          AND json_extract(m.value, '$.__name__') IS NOT NULL
         GROUP BY name
     ) qa USING(name)
     -- Only recompute catalog rows Prometheus has actually reconfirmed

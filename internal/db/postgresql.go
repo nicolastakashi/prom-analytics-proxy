@@ -1177,11 +1177,18 @@ const refreshMetricsUsageSummaryQueryPostgreSQL = `
         GROUP BY serie
     ) da USING(name)
     LEFT JOIN (
-        SELECT (labelMatchers->0->>'__name__') AS name,
+        -- query_count counts selector references: a query credits every
+        -- metric it selects, once per selector.
+        -- Lax mode yields no names for a JSON null labelMatchers instead of raising.
+        SELECT n AS name,
                COUNT(*) AS query_count,
-               MAX(ts)  AS last_queried_at
-        FROM queries
-        WHERE ts BETWEEN $1 AND $2
+               MAX(q.ts) AS last_queried_at
+        FROM queries q
+        CROSS JOIN LATERAL jsonb_array_elements_text(
+            jsonb_path_query_array(q.labelMatchers, '$[*].__name__')
+        ) AS n
+        WHERE q.ts BETWEEN $1 AND $2
+          AND n IS NOT NULL
         GROUP BY 1
     ) qa USING(name)
     -- Only recompute catalog rows Prometheus has actually reconfirmed
