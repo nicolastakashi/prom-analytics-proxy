@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nicolastakashi/prom-analytics-proxy/internal/config"
@@ -49,6 +50,10 @@ type OtlpIngester struct {
 	deniedJobs  map[string]struct{}
 
 	catalog *catalogSync // nil: catalog sync disabled
+
+	// inFlight counts Export calls still running, so shutdown can wait for
+	// them after a forced gRPC stop, which does not wait for handlers.
+	inFlight sync.WaitGroup
 }
 
 func NewOtlpIngester(config *config.Config, store Store) (*OtlpIngester, error) {
@@ -97,16 +102,18 @@ func buildJobSets(cfg *config.Config) (map[string]struct{}, map[string]struct{})
 }
 
 // Run serves OTLP until ctx is done or the server fails. Every return goes
-// through one shutdown path: stop the gRPC server, stop the catalog flusher and
-// wait for it to finish, flush the catalog, then close the downstream exporter,
-// the usage cache and the catalog's seen cache.
+// through one shutdown path: stop the gRPC server (waiting for in-flight Export
+// calls), stop the catalog flusher and wait for it to finish, flush the catalog,
+// then close the downstream exporter, the usage cache and the catalog's seen
+// cache. The flusher is not tied to ctx, so it keeps running while the gRPC
+// server drains.
 func (i *OtlpIngester) Run(ctx context.Context) (err error) {
 	timeout := i.config.Ingester.GracefulShutdownTimeout
 	if timeout <= 0 {
 		timeout = defaultGracefulShutdownTimeout
 	}
 
-	flushCtx, stopFlusher := context.WithCancel(ctx)
+	flushCtx, stopFlusher := context.WithCancel(context.WithoutCancel(ctx))
 	var (
 		grpcServer  *grpc.Server
 		flusherDone chan struct{}
@@ -123,6 +130,9 @@ func (i *OtlpIngester) Run(ctx context.Context) (err error) {
 			case <-shutdownDone:
 			case <-time.After(timeout):
 				grpcServer.Stop()
+				// Stop cancels the RPCs' contexts but does not wait for their
+				// handlers; wait so no Export is still writing when we flush and close.
+				i.inFlight.Wait()
 				timedOut = true
 			}
 		}
@@ -255,6 +265,8 @@ func logExportFailure(ctx context.Context, err error, downstreamEnabled bool) {
 }
 
 func (i *OtlpIngester) Export(ctx context.Context, req *metricspb.ExportMetricsServiceRequest) (_ *metricspb.ExportMetricsServiceResponse, err error) {
+	i.inFlight.Add(1)
+	defer i.inFlight.Done()
 	start := time.Now()
 	rpcInFlight.Inc()
 	defer func() {
