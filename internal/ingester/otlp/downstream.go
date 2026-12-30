@@ -3,7 +3,9 @@ package otlp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"google.golang.org/grpc/backoff"
 	_ "google.golang.org/grpc/balancer/roundrobin"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/resolver"
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 )
@@ -70,6 +73,10 @@ type ExporterOptions struct {
 	ConnectBaseDelay    time.Duration
 	ConnectMaxDelay     time.Duration
 	ConnectMultiplier   float64
+	// RefreshInterval is how often a DNS target is re-resolved; 0 re-resolves
+	// only when a connection fails. A DNS target takes 0 or at least 30s, other
+	// targets ignore it, and a negative value is invalid.
+	RefreshInterval time.Duration
 
 	// dialOptions are appended to the client's dial options.
 	dialOptions []grpc.DialOption
@@ -171,12 +178,17 @@ func mergeExporterOptions(opts *ExporterOptions) ExporterOptions {
 		if opts.ConnectMultiplier > 0 {
 			o.ConnectMultiplier = opts.ConnectMultiplier
 		}
+		o.RefreshInterval = opts.RefreshInterval
 	}
 	return o
 }
 
 func NewOTLPExporter(endpoint string, opts *ExporterOptions) (MetricsExporter, error) {
 	o := mergeExporterOptions(opts)
+	errRefreshInterval := fmt.Errorf("downstream refresh interval %s must be 0 or at least %s", o.RefreshInterval, minRefreshInterval)
+	if o.RefreshInterval < 0 {
+		return nil, errRefreshInterval
+	}
 	serviceConfig, err := buildServiceConfigJSON(o)
 	if err != nil {
 		return nil, err
@@ -209,9 +221,18 @@ func NewOTLPExporter(endpoint string, opts *ExporterOptions) (MetricsExporter, e
 		grpc.WithConnectParams(connectParams),
 		grpc.WithStatsHandler(retryCounter{}),
 	}, o.dialOptions...)
+	if o.RefreshInterval > 0 {
+		dialOptions = append(dialOptions, grpc.WithResolvers(pollingDNSBuilder{dns: resolver.Get("dns"), interval: o.RefreshInterval}))
+	}
 	conn, err := grpc.NewClient(endpoint, dialOptions...)
 	if err != nil {
 		return nil, err
+	}
+	// The target's scheme is known only once the client has parsed it; an
+	// endpoint without one defaults to dns.
+	if o.RefreshInterval > 0 && o.RefreshInterval < minRefreshInterval && strings.HasPrefix(conn.CanonicalTarget(), "dns:") {
+		_ = conn.Close()
+		return nil, errRefreshInterval
 	}
 	return &otlpExporter{client: metricspb.NewMetricsServiceClient(conn), conn: conn}, nil
 }
@@ -335,6 +356,7 @@ func downstreamExporterOptions(cfg *config.Config) ExporterOptions {
 		ConnectBaseDelay:  cfg.Ingester.OTLP.DownstreamConnectBaseDelay,
 		ConnectMaxDelay:   cfg.Ingester.OTLP.DownstreamConnectMaxDelay,
 		ConnectMultiplier: cfg.Ingester.OTLP.DownstreamConnectBackoffMultiplier,
+		RefreshInterval:   cfg.Ingester.OTLP.DownstreamRefreshInterval,
 	}
 }
 

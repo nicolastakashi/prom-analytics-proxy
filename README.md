@@ -447,6 +447,8 @@ Flags (metrics ingester):
     	Max gRPC receive message size for downstream OTLP client (bytes) (env PROM_ANALYTICS_PROXY_OTLP_DOWNSTREAM_MAX_RECV_BYTES) (default 10485760)
   -otlp-downstream-max-send-bytes int
     	Max gRPC send message size for downstream OTLP client (bytes) (env PROM_ANALYTICS_PROXY_OTLP_DOWNSTREAM_MAX_SEND_BYTES) (default 10485760)
+  -otlp-downstream-refresh-interval duration
+    	How often a DNS downstream address is re-resolved so added and removed backends are picked up without a restart, within about the interval plus 30s; traffic spreads across them only with round_robin. 0 disables it; a DNS address needs at least 30s otherwise. Other address schemes ignore it. Negative values are rejected. (env PROM_ANALYTICS_PROXY_OTLP_DOWNSTREAM_REFRESH_INTERVAL)
   -otlp-downstream-retry-backoff-multiplier float
     	Downstream OTLP retry backoff multiplier (env PROM_ANALYTICS_PROXY_OTLP_DOWNSTREAM_RETRY_BACKOFF_MULTIPLIER) (default 1.6)
   -otlp-downstream-retry-codes value
