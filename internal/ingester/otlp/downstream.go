@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	metricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
@@ -14,8 +15,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
 	_ "google.golang.org/grpc/balancer/roundrobin"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 )
 
@@ -48,9 +49,8 @@ type MetricsExporter interface {
 }
 
 type otlpExporter struct {
-	protocol string
-	client   metricspb.MetricsServiceClient
-	conn     *grpc.ClientConn
+	client metricspb.MetricsServiceClient
+	conn   *grpc.ClientConn
 }
 
 type RetryPolicy struct {
@@ -70,6 +70,9 @@ type ExporterOptions struct {
 	ConnectBaseDelay    time.Duration
 	ConnectMaxDelay     time.Duration
 	ConnectMultiplier   float64
+
+	// dialOptions are appended to the client's dial options.
+	dialOptions []grpc.DialOption
 }
 
 func defaultExporterOptions() ExporterOptions {
@@ -127,10 +130,11 @@ func buildServiceConfigJSON(o ExporterOptions) (string, error) {
 	return string(b), nil
 }
 
-func NewOTLPExporter(endpoint string, protocol string, opts *ExporterOptions) (MetricsExporter, error) {
+// mergeExporterOptions overlays the non-zero fields of opts on the defaults.
+func mergeExporterOptions(opts *ExporterOptions) ExporterOptions {
 	o := defaultExporterOptions()
 	if opts != nil {
-		// Merge provided options with defaults so Retry policy remains valid
+		o.dialOptions = opts.dialOptions
 		if opts.MaxSendMsgSizeBytes > 0 {
 			o.MaxSendMsgSizeBytes = opts.MaxSendMsgSizeBytes
 		}
@@ -168,6 +172,11 @@ func NewOTLPExporter(endpoint string, protocol string, opts *ExporterOptions) (M
 			o.ConnectMultiplier = opts.ConnectMultiplier
 		}
 	}
+	return o
+}
+
+func NewOTLPExporter(endpoint string, opts *ExporterOptions) (MetricsExporter, error) {
+	o := mergeExporterOptions(opts)
 	serviceConfig, err := buildServiceConfigJSON(o)
 	if err != nil {
 		return nil, err
@@ -181,35 +190,35 @@ func NewOTLPExporter(endpoint string, protocol string, opts *ExporterOptions) (M
 			MaxDelay:   o.ConnectMaxDelay,
 		},
 	}
-	conn, err := grpc.NewClient(
-		endpoint,
+	dialOptions := append([]grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultServiceConfig(serviceConfig),
 		grpc.WithDefaultCallOptions(
-			grpc.MaxCallSendMsgSize(func() int {
-				if o.MaxSendMsgSizeBytes > 0 {
-					return o.MaxSendMsgSizeBytes
-				}
-				return 10 * 1024 * 1024
-			}()),
-			grpc.MaxCallRecvMsgSize(func() int {
-				if o.MaxRecvMsgSizeBytes > 0 {
-					return o.MaxRecvMsgSizeBytes
-				}
-				return 10 * 1024 * 1024
-			}()),
+			grpc.MaxCallSendMsgSize(o.MaxSendMsgSizeBytes),
+			// grpc-go only retries requests that fit its replay buffer (256 KiB
+			// by default); size it to the send limit so large batches still retry.
+			// The limit is per RPC, and grpc-go buffers each request even with
+			// retries disabled, for transparent retries, so every concurrent
+			// forward can hold up to the send limit in memory.
+			// MaxRetryRPCBufferSize is experimental in grpc-go: an upgrade can
+			// change or remove it. TestForwarder_UnavailableAttemptsFollowRetryPolicy
+			// catches it no longer taking effect.
+			grpc.MaxRetryRPCBufferSize(o.MaxSendMsgSizeBytes),
+			grpc.MaxCallRecvMsgSize(o.MaxRecvMsgSizeBytes),
 		),
 		grpc.WithConnectParams(connectParams),
-	)
+		grpc.WithStatsHandler(retryCounter{}),
+	}, o.dialOptions...)
+	conn, err := grpc.NewClient(endpoint, dialOptions...)
 	if err != nil {
 		return nil, err
 	}
-	return &otlpExporter{protocol: protocol, client: metricspb.NewMetricsServiceClient(conn), conn: conn}, nil
+	return &otlpExporter{client: metricspb.NewMetricsServiceClient(conn), conn: conn}, nil
 }
 
 func (e *otlpExporter) Export(ctx context.Context, req *metricspb.ExportMetricsServiceRequest) error {
 	start := time.Now()
-	_, err := e.client.Export(ctx, req)
+	_, err := e.client.Export(context.WithValue(ctx, attemptsKey{}, new(atomic.Int32)), req)
 	code := "OK"
 	if err != nil {
 		code = status.Code(err).String()
@@ -226,15 +235,54 @@ func (e *otlpExporter) Export(ctx context.Context, req *metricspb.ExportMetricsS
 }
 
 func (e *otlpExporter) Close() error {
-	if e.conn != nil {
-		return e.conn.Close()
-	}
-	return nil
+	return e.conn.Close()
 }
 
-// forwarder sends requests to the downstream endpoint under a timeout,
-// retrying once, 250ms later, a send that fails with Unavailable. A forwarder
-// without an exporter has no downstream.
+// attemptsKey keys the number of attempts an Export call has ended.
+type attemptsKey struct{}
+
+// transparentKey keys whether an attempt is a transparent retry.
+type transparentKey struct{}
+
+// retryCounter counts in ingester_exporter_retries_total every attempt of an
+// Export call after its first, made by the gRPC retry policy. It counts
+// attempts as they end: grpc-go begins, and discards unended, an extra attempt
+// when a retry follows a failure to create the stream. Transparent retries,
+// which grpc-go makes on its own for a request that never reached the server,
+// are not counted, except one made when stream creation fails, which grpc-go
+// reports like a policy retry.
+type retryCounter struct{}
+
+func (retryCounter) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	if _, ok := ctx.Value(attemptsKey{}).(*atomic.Int32); !ok {
+		return ctx
+	}
+	return context.WithValue(ctx, transparentKey{}, new(atomic.Bool))
+}
+
+func (retryCounter) HandleRPC(ctx context.Context, s stats.RPCStats) {
+	transparent, ok := ctx.Value(transparentKey{}).(*atomic.Bool)
+	if !ok {
+		return
+	}
+	switch s := s.(type) {
+	case *stats.Begin:
+		transparent.Store(s.IsTransparentRetryAttempt)
+	case *stats.End:
+		if n := ctx.Value(attemptsKey{}).(*atomic.Int32); !transparent.Load() && n.Add(1) > 1 {
+			exporterRetriesTotal.Inc()
+		}
+	}
+}
+
+func (retryCounter) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context { return ctx }
+
+func (retryCounter) HandleConn(context.Context, stats.ConnStats) {}
+
+// forwarder sends requests to the downstream endpoint under a timeout that
+// covers the whole forward: every attempt of the exporter's gRPC retry policy
+// and every backoff wait between them. A forwarder without an exporter has no
+// downstream.
 type forwarder struct {
 	exporter MetricsExporter
 	timeout  time.Duration
@@ -251,19 +299,7 @@ func (f *forwarder) forward(ctx context.Context, req *metricspb.ExportMetricsSer
 	fctx, cancel := context.WithTimeout(ctx, tout)
 	defer cancel()
 
-	err := f.exporter.Export(fctx, req)
-	if err == nil || status.Code(err) != codes.Unavailable {
-		return err
-	}
-	select {
-	case <-time.After(250 * time.Millisecond):
-	case <-fctx.Done():
-		return fctx.Err()
-	}
-	fctx2, cancel2 := context.WithTimeout(ctx, tout)
-	defer cancel2()
-	exporterRetriesTotal.Inc()
-	return f.exporter.Export(fctx2, req)
+	return f.exporter.Export(fctx, req)
 }
 
 // close closes the exporter, if any.
@@ -278,7 +314,13 @@ func initDownstreamExporter(cfg *config.Config) (MetricsExporter, error) {
 	if downstreamEndpoint == "" {
 		return nil, nil
 	}
-	return NewOTLPExporter(downstreamEndpoint, cfg.Ingester.Protocol, &ExporterOptions{
+	opts := downstreamExporterOptions(cfg)
+	return NewOTLPExporter(downstreamEndpoint, &opts)
+}
+
+// downstreamExporterOptions maps the downstream settings in cfg to exporter options.
+func downstreamExporterOptions(cfg *config.Config) ExporterOptions {
+	return ExporterOptions{
 		MaxSendMsgSizeBytes: cfg.Ingester.OTLP.DownstreamGRPCMaxSendMsgSizeBytes,
 		MaxRecvMsgSizeBytes: cfg.Ingester.OTLP.DownstreamGRPCMaxRecvMsgSizeBytes,
 		BalancerName:        cfg.Ingester.OTLP.BalancerName,
@@ -293,7 +335,7 @@ func initDownstreamExporter(cfg *config.Config) (MetricsExporter, error) {
 		ConnectBaseDelay:  cfg.Ingester.OTLP.DownstreamConnectBaseDelay,
 		ConnectMaxDelay:   cfg.Ingester.OTLP.DownstreamConnectMaxDelay,
 		ConnectMultiplier: cfg.Ingester.OTLP.DownstreamConnectBackoffMultiplier,
-	})
+	}
 }
 
 func computeExportTimeout(ctx context.Context, base time.Duration) time.Duration {
