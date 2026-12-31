@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nicolastakashi/prom-analytics-proxy/internal/config"
@@ -49,7 +50,15 @@ type OtlpIngester struct {
 	deniedJobs  map[string]struct{}
 
 	catalog *catalogSync // nil: catalog sync disabled
+
+	// inFlight counts Export calls still running, so shutdown can wait for
+	// them after a forced gRPC stop, which does not wait for handlers.
+	inFlight sync.WaitGroup
 }
+
+// listenTCP opens the OTLP listener. Tests replace it to force listener and
+// serve failures.
+var listenTCP = net.Listen
 
 func NewOtlpIngester(config *config.Config, store Store) (*OtlpIngester, error) {
 	if config == nil {
@@ -96,14 +105,60 @@ func buildJobSets(cfg *config.Config) (map[string]struct{}, map[string]struct{})
 	return toSet(cfg.Ingester.AllowedJobs), toSet(cfg.Ingester.DeniedJobs)
 }
 
-func (i *OtlpIngester) Run(ctx context.Context) error {
-	lis, err := net.Listen("tcp", i.config.Ingester.OTLP.ListenAddress)
+// Run serves OTLP until ctx is done or the server fails. Every return goes
+// through one shutdown path: stop the gRPC server (waiting for in-flight Export
+// calls), stop the catalog flusher and wait for it to finish, flush the catalog,
+// then close the downstream exporter, the usage cache and the catalog's seen
+// cache. The flusher is not tied to ctx, so it keeps running while the gRPC
+// server drains.
+func (i *OtlpIngester) Run(ctx context.Context) (err error) {
+	timeout := i.config.Ingester.GracefulShutdownTimeout
+	if timeout <= 0 {
+		timeout = defaultGracefulShutdownTimeout
+	}
+
+	flushCtx, stopFlusher := context.WithCancel(context.WithoutCancel(ctx))
+	var (
+		grpcServer  *grpc.Server
+		flusherDone chan struct{}
+		timedOut    bool
+	)
+	defer func() {
+		if grpcServer != nil {
+			shutdownDone := make(chan struct{})
+			go func() {
+				grpcServer.GracefulStop()
+				close(shutdownDone)
+			}()
+			select {
+			case <-shutdownDone:
+			case <-time.After(timeout):
+				grpcServer.Stop()
+				// Stop cancels the RPCs' contexts but does not wait for their
+				// handlers; wait so no Export is still writing when we flush and close.
+				i.inFlight.Wait()
+				timedOut = true
+			}
+		}
+		stopFlusher()
+		if flusherDone != nil {
+			<-flusherDone
+		}
+
+		i.catalog.flushOnShutdown(timeout)
+
+		i.forwarder.close()
+		i.usage.close()
+		i.catalog.close()
+		if timedOut && err == nil {
+			err = ctx.Err()
+		}
+	}()
+
+	lis, err := listenTCP("tcp", i.config.Ingester.OTLP.ListenAddress)
 	if err != nil {
 		return err
 	}
-
-	serverOpts := grpcServerOptions(i.config)
-	grpcServer := grpc.NewServer(serverOpts...)
 
 	exp, err := initDownstreamExporter(i.config)
 	if err != nil {
@@ -117,6 +172,7 @@ func (i *OtlpIngester) Run(ctx context.Context) error {
 		slog.InfoContext(ctx, "ingester.downstream.disabled")
 	}
 
+	grpcServer = grpc.NewServer(grpcServerOptions(i.config)...)
 	metricspb.RegisterMetricsServiceServer(grpcServer, i)
 	healthpb.RegisterHealthServer(grpcServer, i.healthSrv)
 	reflection.Register(grpcServer)
@@ -133,7 +189,11 @@ func (i *OtlpIngester) Run(ctx context.Context) error {
 
 	i.healthSrv.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 
-	go i.catalog.run(ctx)
+	flusherDone = make(chan struct{})
+	go func() {
+		defer close(flusherDone)
+		i.catalog.run(flushCtx)
+	}()
 
 	select {
 	case <-ctx.Done():
@@ -142,35 +202,10 @@ func (i *OtlpIngester) Run(ctx context.Context) error {
 			time.Sleep(d)
 		}
 		_ = lis.Close()
-		shutdownDone := make(chan struct{})
-		go func() {
-			grpcServer.GracefulStop()
-			close(shutdownDone)
-		}()
-		timeout := i.config.Ingester.GracefulShutdownTimeout
-		if timeout <= 0 {
-			timeout = defaultGracefulShutdownTimeout
-		}
-		timedOut := false
-		select {
-		case <-shutdownDone:
-		case <-time.After(timeout):
-			grpcServer.Stop()
-			timedOut = true
-		}
-
-		i.catalog.flushOnShutdown(timeout)
-
-		i.forwarder.close()
-		i.usage.close()
-		i.catalog.close()
-		if timedOut {
-			return ctx.Err()
-		}
 		return nil
-	case err := <-serveErrCh:
-		if err != nil && !errors.Is(err, net.ErrClosed) {
-			return err
+	case serveErr := <-serveErrCh:
+		if serveErr != nil && !errors.Is(serveErr, net.ErrClosed) {
+			return serveErr
 		}
 		return nil
 	}
@@ -234,6 +269,8 @@ func logExportFailure(ctx context.Context, err error, downstreamEnabled bool) {
 }
 
 func (i *OtlpIngester) Export(ctx context.Context, req *metricspb.ExportMetricsServiceRequest) (_ *metricspb.ExportMetricsServiceResponse, err error) {
+	i.inFlight.Add(1)
+	defer i.inFlight.Done()
 	start := time.Now()
 	rpcInFlight.Inc()
 	defer func() {

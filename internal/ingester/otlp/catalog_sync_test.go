@@ -184,6 +184,18 @@ func TestCatalogSync_RunShutdownClosesSeenCache(t *testing.T) {
 	assert.True(t, seen.closed)
 }
 
+// TestCatalogSync_RunListenFailureClosesSeenCache verifies Run closes the seen
+// cache when it fails before serving, because the listen address is invalid.
+func TestCatalogSync_RunListenFailureClosesSeenCache(t *testing.T) {
+	seen := newFakeCatalogSeenCache()
+	ing := newCatalogIngester(t, &fakeStore{}, seen)
+	ing.config.Ingester.OTLP.ListenAddress = "invalid-address"
+
+	require.Error(t, ing.Run(context.Background()))
+
+	assert.True(t, seen.closed)
+}
+
 // TestNewCatalogSync_Settings verifies the configured flush interval, seen
 // TTL and buffer size are applied, and that 0 or a negative value means 30s,
 // 1h and 10000.
