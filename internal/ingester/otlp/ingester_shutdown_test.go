@@ -13,6 +13,9 @@ import (
 	"github.com/nicolastakashi/prom-analytics-proxy/internal/db"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // closeRecordingUsageCache is a MetricUsageCache that records whether Close ran.
@@ -195,4 +198,327 @@ func TestRun_ShutdownWaitsForPeriodicFlush(t *testing.T) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	assert.Equal(t, 1, store.maxActive, "shutdown flush overlapped the periodic flush")
+}
+
+// exporterCleanup is how long blockingExporter lingers after its ctx is done.
+const exporterCleanup = 50 * time.Millisecond
+
+// blockingExporter is a downstream exporter whose Export blocks until release
+// is closed, then succeeds. When ctx is done first, it lingers for
+// exporterCleanup before it returns ctx's error, so a shutdown that closes the
+// exporter, or returns before Export has returned, is caught. Close records
+// whether an Export was still running.
+type blockingExporter struct {
+	entered chan struct{} // closed when the first Export starts
+	release chan struct{}
+	once    sync.Once
+
+	mu                sync.Mutex
+	active            int
+	closed            bool
+	closedWhileActive bool
+}
+
+func newBlockingExporter() *blockingExporter {
+	return &blockingExporter{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (e *blockingExporter) Export(ctx context.Context, _ *colmetricspb.ExportMetricsServiceRequest) error {
+	e.mu.Lock()
+	e.active++
+	e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		e.active--
+		e.mu.Unlock()
+	}()
+	e.once.Do(func() { close(e.entered) })
+
+	select {
+	case <-e.release:
+		return nil
+	case <-ctx.Done():
+		time.Sleep(exporterCleanup)
+		return ctx.Err()
+	}
+}
+
+func (e *blockingExporter) Close() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.closed = true
+	if e.active > 0 {
+		e.closedWhileActive = true
+	}
+	return nil
+}
+
+// failableListener is a real TCP listener whose Accept returns acceptErr once
+// fail is closed. Connections already accepted stay open, so a serve failure
+// can be tested while calls are in flight.
+type failableListener struct {
+	net.Listener
+	fail      chan struct{}
+	acceptErr error
+}
+
+type acceptResult struct {
+	conn net.Conn
+	err  error
+}
+
+func (l *failableListener) Accept() (net.Conn, error) {
+	res := make(chan acceptResult, 1)
+	go func() {
+		conn, err := l.Listener.Accept()
+		res <- acceptResult{conn, err}
+	}()
+	select {
+	case r := <-res:
+		return r.conn, r.err
+	case <-l.fail:
+		return nil, l.acceptErr
+	}
+}
+
+// newRealListener makes Run use a real loopback listener, and returns it.
+func newRealListener(t *testing.T, acceptErr error) *failableListener {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	fl := &failableListener{Listener: l, fail: make(chan struct{}), acceptErr: acceptErr}
+	useListener(t, fl)
+	return fl
+}
+
+// exportOver sends one Export to addr over gRPC. The returned channel receives
+// the call's error.
+func exportOver(t *testing.T, addr string) <-chan error {
+	t.Helper()
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	done := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_, err := colmetricspb.NewMetricsServiceClient(conn).Export(ctx, metricsRequest(makeGauge("in_flight_metric", "", "")))
+		done <- err
+	}()
+	return done
+}
+
+func startRun(ctx context.Context, ing *OtlpIngester) <-chan error {
+	done := make(chan error, 1)
+	go func() { done <- ing.Run(ctx) }()
+	return done
+}
+
+// waitRun returns the result of Run, failing the test if Run has not returned
+// within 10 seconds.
+func waitRun(t *testing.T, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return")
+		return nil
+	}
+}
+
+// seenOrderStore records whether a catalog upsert ran after the seen cache was closed.
+type seenOrderStore struct {
+	fakeStore
+	seen               *fakeCatalogSeenCache
+	upsertedAfterClose bool
+}
+
+func (s *seenOrderStore) UpsertMetricsCatalog(ctx context.Context, items []db.MetricCatalogItem) error {
+	if s.seen.closed {
+		s.upsertedAfterClose = true
+	}
+	return s.fakeStore.UpsertMetricsCatalog(ctx, items)
+}
+
+// blockingStore's upserts block until ctx is done.
+type blockingStore struct {
+	fakeStore
+}
+
+func (s *blockingStore) UpsertMetricsCatalog(ctx context.Context, _ []db.MetricCatalogItem) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestRun_ServeErrorFlushesBufferedCatalog verifies a serve failure still
+// flushes the catalog buffer before Run returns the error.
+func TestRun_ServeErrorFlushesBufferedCatalog(t *testing.T) {
+	serveErr := errors.New("accept failed")
+	useListener(t, newFakeListener(serveErr))
+
+	store := &fakeStore{}
+	ing := newCatalogIngester(t, store, nil)
+	ing.config.Ingester.OTLP.ListenAddress = "127.0.0.1:0"
+	exportMetrics(t, ing, makeGauge("buffered_metric", "", ""))
+
+	require.ErrorIs(t, ing.Run(context.Background()), serveErr)
+	assert.Equal(t, [][]string{{"buffered_metric"}}, store.upsertedNames())
+}
+
+// TestRun_ServeErrorIsNotReplacedByStopTimeout verifies that when a serve
+// failure leaves an Export in flight and the graceful stop times out, Run
+// still returns the serve error, and the exporter is closed only after the
+// Export has returned.
+func TestRun_ServeErrorIsNotReplacedByStopTimeout(t *testing.T) {
+	serveErr := errors.New("accept failed")
+	lis := newRealListener(t, serveErr)
+
+	exp := newBlockingExporter()
+	ing := newCatalogIngester(t, &fakeStore{}, nil)
+	ing.config.Ingester.DryRun = true
+	ing.config.Ingester.GracefulShutdownTimeout = 100 * time.Millisecond
+	ing.SetExporter(exp)
+	// Keep the downstream timeout from ending the blocked Export before the test does.
+	ing.forwarder.timeout = time.Minute
+
+	runDone := startRun(context.Background(), ing)
+	exportOver(t, lis.Addr().String())
+	<-exp.entered
+	close(lis.fail)
+
+	require.ErrorIs(t, waitRun(t, runDone), serveErr)
+	exp.mu.Lock()
+	defer exp.mu.Unlock()
+	assert.True(t, exp.closed)
+	assert.False(t, exp.closedWhileActive, "exporter closed while an Export was running")
+}
+
+// TestRun_GracefulShutdownLetsInFlightExportFinish verifies that an Export in
+// flight when shutdown starts is allowed to finish, and that the exporter and
+// usage cache are closed after it has.
+func TestRun_GracefulShutdownLetsInFlightExportFinish(t *testing.T) {
+	lis := newRealListener(t, nil)
+
+	exp := newBlockingExporter()
+	usage := &closeRecordingUsageCache{}
+	ing := newCatalogIngester(t, &fakeStore{}, nil)
+	ing.config.Ingester.DryRun = true
+	ing.config.Ingester.GracefulShutdownTimeout = 5 * time.Second
+	ing.SetExporter(exp)
+	// Keep the downstream timeout from ending the blocked Export before the test does.
+	ing.forwarder.timeout = time.Minute
+	ing.SetMetricCache(usage)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := startRun(ctx, ing)
+	clientDone := exportOver(t, lis.Addr().String())
+	<-exp.entered
+
+	cancel()
+	time.Sleep(50 * time.Millisecond)
+	close(exp.release)
+
+	require.NoError(t, <-clientDone, "in-flight Export was cut off")
+	require.NoError(t, waitRun(t, runDone))
+	exp.mu.Lock()
+	defer exp.mu.Unlock()
+	assert.True(t, exp.closed)
+	assert.False(t, exp.closedWhileActive)
+	assert.True(t, usage.closed)
+}
+
+// TestRun_StuckExportIsForcedAfterGracefulTimeout verifies that an Export that
+// does not finish within the graceful timeout is cut off, that Run then returns
+// ctx's error, and that the exporter is closed only after the Export has returned.
+func TestRun_StuckExportIsForcedAfterGracefulTimeout(t *testing.T) {
+	lis := newRealListener(t, nil)
+
+	exp := newBlockingExporter()
+	ing := newCatalogIngester(t, &fakeStore{}, nil)
+	ing.config.Ingester.DryRun = true
+	ing.config.Ingester.GracefulShutdownTimeout = 100 * time.Millisecond
+	ing.SetExporter(exp)
+	// Keep the downstream timeout from ending the blocked Export before the test does.
+	ing.forwarder.timeout = time.Minute
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := startRun(ctx, ing)
+	exportOver(t, lis.Addr().String())
+	<-exp.entered
+
+	cancel()
+	require.ErrorIs(t, waitRun(t, runDone), context.Canceled)
+	exp.mu.Lock()
+	defer exp.mu.Unlock()
+	assert.True(t, exp.closed)
+	assert.False(t, exp.closedWhileActive, "exporter closed while an Export was running")
+}
+
+// TestRun_FlusherKeepsWritingWhileServerDrains verifies the catalog flusher is
+// still running while the gRPC server drains an in-flight Export, so the
+// buffered metric is written before the Export finishes.
+func TestRun_FlusherKeepsWritingWhileServerDrains(t *testing.T) {
+	lis := newRealListener(t, nil)
+
+	store := &fakeStore{}
+	exp := newBlockingExporter()
+	ing := newCatalogIngester(t, store, nil)
+	ing.catalog.flushInterval = 10 * time.Millisecond
+	ing.config.Ingester.DryRun = true
+	ing.config.Ingester.GracefulShutdownTimeout = 5 * time.Second
+	ing.SetExporter(exp)
+	// Keep the downstream timeout from ending the blocked Export before the test does.
+	ing.forwarder.timeout = time.Minute
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := startRun(ctx, ing)
+	clientDone := exportOver(t, lis.Addr().String())
+	<-exp.entered
+
+	// The Export queued its metric before it reached the exporter, and is still
+	// running, so the server is draining. The flusher must write the metric now.
+	cancel()
+	require.Eventually(t, func() bool { return len(store.upsertedNames()) > 0 },
+		5*time.Second, 5*time.Millisecond, "flusher did not write while the server drained")
+
+	close(exp.release)
+	require.NoError(t, <-clientDone)
+	require.NoError(t, waitRun(t, runDone))
+}
+
+// TestRun_ShutdownFlushesBeforeClosingSeenCache verifies the shutdown flush
+// writes the buffered metrics before the seen cache is closed.
+func TestRun_ShutdownFlushesBeforeClosingSeenCache(t *testing.T) {
+	seen := newFakeCatalogSeenCache()
+	store := &seenOrderStore{seen: seen}
+	ing := newCatalogIngester(t, store, seen)
+	ing.config.Ingester.OTLP.ListenAddress = "127.0.0.1:0"
+	exportMetrics(t, ing, makeGauge("shutdown_metric", "", ""))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.NoError(t, waitRun(t, startRun(ctx, ing)))
+
+	assert.Equal(t, [][]string{{"shutdown_metric"}}, store.upsertedNames())
+	assert.False(t, store.upsertedAfterClose, "shutdown flush ran after the seen cache was closed")
+	assert.True(t, seen.closed)
+}
+
+// TestRun_ShutdownFlushIsBoundedByGracefulTimeout verifies that a shutdown
+// flush whose database write never returns is cut off at the graceful timeout.
+func TestRun_ShutdownFlushIsBoundedByGracefulTimeout(t *testing.T) {
+	ing := newCatalogIngester(t, &blockingStore{}, nil)
+	ing.config.Ingester.OTLP.ListenAddress = "127.0.0.1:0"
+	ing.config.Ingester.GracefulShutdownTimeout = 100 * time.Millisecond
+	exportMetrics(t, ing, makeGauge("stuck_metric", "", ""))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	require.NoError(t, waitRun(t, startRun(ctx, ing)))
+	assert.Less(t, time.Since(start), 5*time.Second)
 }
