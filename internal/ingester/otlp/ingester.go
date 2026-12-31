@@ -56,6 +56,10 @@ type OtlpIngester struct {
 	inFlight sync.WaitGroup
 }
 
+// listenTCP opens the OTLP listener. Tests replace it to force listener and
+// serve failures.
+var listenTCP = net.Listen
+
 func NewOtlpIngester(config *config.Config, store Store) (*OtlpIngester, error) {
 	if config == nil {
 		return nil, fmt.Errorf("config cannot be nil")
@@ -151,7 +155,7 @@ func (i *OtlpIngester) Run(ctx context.Context) (err error) {
 		}
 	}()
 
-	lis, err := net.Listen("tcp", i.config.Ingester.OTLP.ListenAddress)
+	lis, err := listenTCP("tcp", i.config.Ingester.OTLP.ListenAddress)
 	if err != nil {
 		return err
 	}
