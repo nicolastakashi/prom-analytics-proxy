@@ -34,6 +34,7 @@ func (p *benchDBProvider) GetSeriesMetadataByNames(_ context.Context, _ []string
 }
 
 func (p *benchDBProvider) Close() error                                 { return nil }
+func (p *benchDBProvider) Ping(_ context.Context) error                 { return nil }
 func (p *benchDBProvider) WithDB(_ func(*sql.DB))                       {}
 func (p *benchDBProvider) Insert(_ context.Context, _ []db.Query) error { return nil }
 func (p *benchDBProvider) InsertRulesUsage(_ context.Context, _ []db.RulesUsage) error {

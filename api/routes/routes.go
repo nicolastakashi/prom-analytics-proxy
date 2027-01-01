@@ -53,6 +53,8 @@ type LimitsConfig struct {
 	SeriesLimit   uint64
 }
 
+const defaultReadyzTimeout = 2 * time.Second
+
 type routes struct {
 	handler http.Handler
 	mux     *http.ServeMux
@@ -65,9 +67,16 @@ type routes struct {
 	seriesLimit       *uint64
 	limits            LimitsConfig
 	config            *config.Config
+	readyzTimeout     time.Duration
 }
 
 type Option func(*routes)
+
+func WithReadyzTimeout(timeout time.Duration) Option {
+	return func(r *routes) {
+		r.readyzTimeout = timeout
+	}
+}
 
 func WithDBProvider(dbProvider db.Provider) Option {
 	return func(r *routes) {
@@ -92,6 +101,8 @@ func WithHandlers(uiFS fs.FS, registry *prometheus.Registry, isTracingEnabled bo
 		i := signalhttp.NewHandlerInstrumenter(registry, []string{"handler"})
 		mux := http.NewServeMux()
 		mux.Handle("/", r.ui(uiFS))
+		mux.HandleFunc("/livez", r.livez)
+		mux.HandleFunc("/readyz", r.readyz)
 		mux.Handle("/metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
 		// pprof endpoints
 		mux.HandleFunc("/debug/pprof/", pprof.Index)
@@ -1453,4 +1464,33 @@ func (r *routes) metricsUnused(w http.ResponseWriter, req *http.Request) {
 	writeJSONResponse(req, w, struct {
 		Data []models.UnusedMetric `json:"data"`
 	}{Data: items})
+}
+
+func (r *routes) livez(w http.ResponseWriter, req *http.Request) {
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write([]byte("ok")); err != nil {
+		slog.ErrorContext(req.Context(), "api.http.livez_write_error", "err", err)
+	}
+}
+
+func (r *routes) readyz(w http.ResponseWriter, req *http.Request) {
+	if r.dbProvider == nil {
+		http.Error(w, "not ready", http.StatusServiceUnavailable)
+		return
+	}
+	timeout := r.readyzTimeout
+	if timeout <= 0 {
+		timeout = defaultReadyzTimeout
+	}
+	pingCtx, cancel := context.WithTimeout(req.Context(), timeout)
+	defer cancel()
+	if err := r.dbProvider.Ping(pingCtx); err != nil {
+		slog.WarnContext(req.Context(), "api.http.readyz_db_ping_failed", "err", err)
+		http.Error(w, "not ready", http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write([]byte("ok")); err != nil {
+		slog.ErrorContext(req.Context(), "api.http.readyz_write_error", "err", err)
+	}
 }

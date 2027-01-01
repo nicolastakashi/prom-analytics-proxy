@@ -65,6 +65,11 @@ func (m *MockDBProvider) Close() error {
 	return args.Error(0)
 }
 
+func (m *MockDBProvider) Ping(ctx context.Context) error {
+	args := m.Called(ctx)
+	return args.Error(0)
+}
+
 func (m *MockDBProvider) WithDB(f func(db *sql.DB)) {
 	m.Called(f)
 }

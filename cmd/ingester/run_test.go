@@ -247,3 +247,34 @@ func TestServe_ExposesHealthAndMetrics(t *testing.T) {
 	status, _ = httpGet(t, base+"/nosuchpath")
 	require.Equal(t, http.StatusNotFound, status)
 }
+
+// Not parallel: swaps config.DefaultConfig.
+func TestServe_ReadyzStaysReadyWhenDatabaseAndCacheUnreachable(t *testing.T) {
+	addr := "127.0.0.1:" + strconv.Itoa(closedPort(t))
+	configure(t,
+		"-database-provider=postgresql",
+		"-postgresql-addr=127.0.0.1",
+		"-postgresql-port="+strconv.Itoa(closedPort(t)),
+		"-postgresql-dial-timeout=1s",
+		"-ingester-cache-enabled=true",
+		"-ingester-cache-addr=127.0.0.1:"+strconv.Itoa(closedPort(t)),
+		"-ingester-metrics-listen-address="+addr,
+		"-ingester-drain-delay=100ms",
+	)
+	cancel, result := startServe(t)
+	base := "http://" + addr
+
+	require.Eventually(t, func() bool {
+		status, body := httpGet(t, base+"/readyz")
+		return status == http.StatusOK && body == "ok"
+	}, 10*time.Second, 20*time.Millisecond, "/readyz never answered 200 ok while DB and cache are unreachable")
+	require.Never(t, func() bool { return len(result) > 0 }, 2*time.Second, 10*time.Millisecond)
+
+	status, body := httpGet(t, base+"/readyz")
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, "ok", body)
+
+	cancel()
+	err := awaitResult(t, result, 30*time.Second)
+	require.ErrorIs(t, err, context.Canceled)
+}
