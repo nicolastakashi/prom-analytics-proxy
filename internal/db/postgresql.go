@@ -166,6 +166,10 @@ func (p *PostGreSQLProvider) WithDB(f func(db *sql.DB)) {
 	f(p.db)
 }
 
+func (p *PostGreSQLProvider) Ping(ctx context.Context) error {
+	return p.db.PingContext(ctx)
+}
+
 // metricMatcherJSON builds the JSONB matcher used in labelMatchers @> predicates
 func metricMatcherJSON(metric string) string {
 	return fmt.Sprintf(`[{"__name__": "%s"}]`, metric)

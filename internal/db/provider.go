@@ -54,6 +54,7 @@ type Provider interface {
 	GetDashboardUsage(ctx context.Context, params DashboardUsageParams) (PagedResult, error)
 	GetSeriesMetadataByNames(ctx context.Context, names []string, job string) ([]models.MetricMetadata, error)
 	DeleteQueriesBefore(ctx context.Context, cutoff time.Time) (int64, error)
+	Ping(ctx context.Context) error
 
 	Close() error
 }

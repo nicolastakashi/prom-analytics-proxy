@@ -200,6 +200,12 @@ func (p *SQLiteProvider) WithDB(f func(db *sql.DB)) {
 	f(p.db)
 }
 
+func (p *SQLiteProvider) Ping(ctx context.Context) error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.db.PingContext(ctx)
+}
+
 func (p *SQLiteProvider) Insert(ctx context.Context, queries []Query) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
